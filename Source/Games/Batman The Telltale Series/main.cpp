@@ -155,7 +155,7 @@ uint32_t g_skin_prev_invalid_last_frame = 0;
 uint32_t g_skin_buffers = 0;
 
 #if LUMA_HAS_RECIPE_PROVIDERS
-// Safety net for the depth-of-field tonemap permutations without a HLSL replacement (see the recipe for details)
+// The DXP recipe handles every tonemap variant (there is no HLSL tonemap), see the recipe for details
 static constexpr const char* kTonemapClipHDRRecipe = "PS/Batman_TonemapClipHDR.recipe.yml";
 #endif
 
@@ -442,8 +442,8 @@ public:
 #if LUMA_HAS_RECIPE_PROVIDERS
       Patch::RegisterRecipe({
          .identity = kTonemapClipHDRRecipe,
-         .display_name = "Tonemap clip removal (HDR, unknown variants)",
-         .description = "Removes the white clip of the depth of field tonemaps that have no HLSL replacement (HDR only).",
+         .display_name = "Tonemap HDR (all variants)",
+         .description = "Expands every curve tonemap past its SDR white in HDR (or with SDR Tonemap on) and removes the white and brightness/gamma clamps, leaving the highlights to the display composition's peak rolloff.",
          .default_enabled = true,
          .visibility = Patch::RecipeVisibility::Always,
       });
@@ -550,11 +550,16 @@ public:
    void OnInitDevice(ID3D11Device* native_device, DeviceData& device_data) override
    {
 #if LUMA_HAS_RECIPE_PROVIDERS
-      // DisplayMode is at byte 32 of the settings (cb13[2].x), the recipe reads it from that element
+      // The recipe reads DisplayMode (x), GameSettings.VanillaHueRestore (y) and GameSettings.SDRTonemap (z) from the settings rows given by these elements
       constexpr size_t display_mode_offset = offsetof(CB::LumaGlobalSettings, DisplayMode);
       static_assert(display_mode_offset % sizeof(float4) == 0); // Recipe selects the x component.
+      constexpr size_t hue_restore_offset = offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, VanillaHueRestore);
+      static_assert(hue_restore_offset % sizeof(float4) == 4); // Recipe selects the y component.
+      constexpr size_t sdr_tonemap_offset = offsetof(CB::LumaGlobalSettings, GameSettings) + offsetof(CB::LumaGameSettings, SDRTonemap);
+      static_assert(sdr_tonemap_offset == hue_restore_offset + 4); // Same row as VanillaHueRestore, the recipe reads the z component.
       dxp::PatchOptions options;
       options.SetEnv("display_mode_element", uint32_t(display_mode_offset / sizeof(float4)));
+      options.SetEnv("game_settings_element", uint32_t(hue_restore_offset / sizeof(float4)));
       Patch::SetOptions(device_data, CompileTimeStringHash(kTonemapClipHDRRecipe), std::move(options));
 #endif
 
@@ -593,7 +598,7 @@ public:
       {
          game_device_data.mask_composite_drawn = true;
       }
-      // A Luma replaced draw that isn't one of the other replaced passes (bloom, final) is a tonemap patched by the DXP recipe "Batman_TonemapClipHDR" (an unlisted variant).
+      // A Luma replaced draw that isn't one of the other replaced passes (bloom, final) is a tonemap patched by the DXP recipe "Batman_TonemapClipHDR", which handles every tonemap variant (there is no HLSL tonemap).
       // Keep this exclusion list in sync with the mod's non tonemap shader replacements.
       // Only a patched draw right after the mask composite (the tonemap slot) counts, in case the recipe ever matches a non tonemap shader.
       const bool is_patched_tonemap = is_custom_pass && game_device_data.mask_composite_drawn && !game_device_data.ui_phase && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0xECA88FA4, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0xB63CFF4E, reshade::api::shader_stage::pixel);
