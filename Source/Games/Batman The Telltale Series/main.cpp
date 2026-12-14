@@ -29,6 +29,7 @@
 #include "xegtao.h"
 #include "perf_timers.h"
 #include "light_cap_patch.h"
+#include "emissive_auto.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -77,6 +78,9 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    // The post mask composite (0xD502A098) ran this frame: the tonemap follows it
    bool mask_composite_drawn = false;
    ComPtr<ID3D11Resource> ui_scene_resource;
+
+   // The game's glow mask (PS slot 1 of the bloom prefilter draw), forwarded to the bloom composite at PS slot 5 (see "OnDrawOrDispatchBatman()"). Reset in "OnPresent()".
+   ComPtr<ID3D11ShaderResourceView> emissive_mask_srv;
    // Patched blend states for the UI draws, by the original blend state (null = the default one). The original is kept alive so its address can't be reused.
    struct UIBlendState
    {
@@ -124,6 +128,10 @@ constexpr UINT hdr10_scene_slot = 64;
 // HDR output is always HDR10 (PQ BT.2020, 10 bit). The swapchain gets it when a display is in HDR at device creation ("OnInitDevice()"): with Windows
 // HDR off, a PQ swapchain would show a washed out picture, so SDR keeps a 16 bit float (scRGB) one, which Windows shows as SDR.
 bool g_output_hdr10_active = false; // What the swapchain was created with
+
+// Emissive Boost: the user's value, and whether Auto is on (the boost scaled to the display's peak, see "emissive_auto.h"). The applied value is in the cbuffer (see "GetAppliedEmissiveBoost()").
+float g_emissive_boost_user = 2.f;
+bool g_emissive_boost_auto = true;
 
 // RCAS sharpening strength applied after DLSS / FSR (0 = off), see "TryDrawDLSS()"
 float g_rcas_sharpness = 0.f;
@@ -528,7 +536,10 @@ public:
       // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.VanillaHueRestore = cb_luma_global_settings.GameSettings.VanillaHueRestore = 1.f;
-      default_luma_global_game_settings.BloomMatchVanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla = 1;
+      default_luma_global_game_settings.BloomHDRRange = cb_luma_global_settings.GameSettings.BloomHDRRange = 0.f;
+      default_luma_global_game_settings.BloomStrength = cb_luma_global_settings.GameSettings.BloomStrength = 1.f;
+      default_luma_global_game_settings.EmissiveBoost = cb_luma_global_settings.GameSettings.EmissiveBoost = 2.f;
+      default_luma_global_game_settings.BloomWideBlur = cb_luma_global_settings.GameSettings.BloomWideBlur = 0u;
       default_luma_global_game_settings.Dithering = cb_luma_global_settings.GameSettings.Dithering = 1.f;
       default_luma_global_game_settings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap = 0.f;
 
@@ -1162,6 +1173,19 @@ public:
          if (BatmanMotionVectors::TryDraw(native_device, native_device_context, cmd_list_data, device_data, draw_targets, game_device_data.batman_mv, game_device_data.skinned_previous, original_shader_hashes, original_draw_dispatch_func))
             replaced = true;
       }
+      // The bloom composite (0xECA88FA4) reads this frame's glow mask at PS slot 5 (captured at the bloom prefilter below). The draw runs through the original draw.
+      // Slot 5's previous SRV is restored afterwards (null when nothing was bound).
+      if (!replaced && is_draw && game_device_data.emissive_mask_srv && original_shader_hashes.Contains(0xECA88FA4, reshade::api::shader_stage::pixel))
+      {
+         ComPtr<ID3D11ShaderResourceView> previous_srv;
+         native_device_context->PSGetShaderResources(5, 1, previous_srv.put());
+         ID3D11ShaderResourceView* const mask_srv = game_device_data.emissive_mask_srv.get();
+         native_device_context->PSSetShaderResources(5, 1, &mask_srv);
+         (*original_draw_dispatch_func)();
+         ID3D11ShaderResourceView* const restore_srv = previous_srv.get();
+         native_device_context->PSSetShaderResources(5, 1, &restore_srv);
+         replaced = true;
+      }
       if (!replaced && jittered)
       {
          (*original_draw_dispatch_func)();
@@ -1171,6 +1195,14 @@ public:
          native_device_context->RSSetViewports(viewport_count, viewports);
       if (replaced)
          return DrawOrDispatchOverrideType::Replaced;
+
+      // The bloom prefilter's glow mask (slot 1, the game's own binding before anything below runs): kept for this frame's bloom composite
+      if (original_draw_dispatch_func && original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel))
+      {
+         ComPtr<ID3D11ShaderResourceView> mask_srv;
+         native_device_context->PSGetShaderResources(1, 1, mask_srv.put());
+         game_device_data.emissive_mask_srv = mask_srv;
+      }
 
       // The bloom prefilter, the first draw of a frame that reads the scene, takes the place of the anti-aliasing: DLSS runs on the scene before it
       if (original_draw_dispatch_func && original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !game_device_data.dlss_tried_frame)
@@ -1221,6 +1253,16 @@ public:
 
       return DrawOrDispatchOverrideType::None;
    }
+   // The Emissive Boost the shaders use: the user's, or with Auto the one for this display's peak and paper white (the brighter of the scene and UI whites, as the display rolloff)
+   float GetAppliedEmissiveBoost()
+   {
+      if (!g_emissive_boost_auto)
+         return g_emissive_boost_user;
+      const double white_nits = (std::max)(double(cb_luma_global_settings.ScenePaperWhite), double(cb_luma_global_settings.UIPaperWhite));
+      const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
+      return BatmanEmissiveAuto::AutoEmissiveBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
+   }
+
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       ConstantCapture::OnPresent();
@@ -1233,6 +1275,7 @@ public:
       game_device_data.dlss_tried_frame = false;
       game_device_data.ui_phase = false;
       game_device_data.mask_composite_drawn = false;
+      game_device_data.emissive_mask_srv.reset();
       game_device_data.ui_scene_resource.reset();
       game_device_data.back_buffer_tested = nullptr;
       game_device_data.back_buffer_tested_answer = false;
@@ -1274,6 +1317,7 @@ public:
 
       // Lets the shaders know SR engaged this frame (like Just Cause 3)
       cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
+      cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
       device_data.cb_luma_global_settings_dirty = true;
 
       g_dlss_draws_last_frame = g_dlss_draws_frame;
@@ -1315,7 +1359,15 @@ public:
       // ReShade.ini is ready here, so load its values.
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
       reshade::get_config_value(runtime, NAME, "VanillaHueRestore", cb_luma_global_settings.GameSettings.VanillaHueRestore);
-      reshade::get_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
+      reshade::get_config_value(runtime, NAME, "BloomHDRRange", cb_luma_global_settings.GameSettings.BloomHDRRange);
+      reshade::get_config_value(runtime, NAME, "BloomStrength", cb_luma_global_settings.GameSettings.BloomStrength);
+      reshade::get_config_value(runtime, NAME, "EmissiveBoost", g_emissive_boost_user);
+      g_emissive_boost_user = std::clamp(g_emissive_boost_user, 1.f, 4.f);
+      uint32_t emissive_boost_auto = 1u;
+      reshade::get_config_value(runtime, NAME, "EmissiveBoostAuto", emissive_boost_auto);
+      g_emissive_boost_auto = emissive_boost_auto != 0u;
+      cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
+      reshade::get_config_value(runtime, NAME, "BloomWideBlur", cb_luma_global_settings.GameSettings.BloomWideBlur);
       reshade::get_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
@@ -1377,18 +1429,86 @@ public:
       ImGui::EndDisabled();
 
       // Bloom: SDR always matches the vanilla bloom range, so this only applies in HDR (with the Luma tonemap)
-      begin_section("Bloom", hdr && luma_tonemap, hdr ? needs_luma_tonemap : "Off: SDR always uses the original bloom.");
-      bool bloom_match_vanilla = cb_luma_global_settings.GameSettings.BloomMatchVanilla != 0;
-      if (ImGui::Checkbox("Match Vanilla Intensity##BloomMatchVanilla", &bloom_match_vanilla))
+      begin_section("Bloom", luma_tonemap, needs_luma_tonemap);
+      // HDR Range is HDR only: SDR always uses the vanilla bloom range
+      ImGui::BeginDisabled(!hdr);
+      if (ImGui::SliderFloat("HDR Range##BloomHDRRange", &cb_luma_global_settings.GameSettings.BloomHDRRange, 0.f, 1.f, "%.2f"))
       {
-         cb_luma_global_settings.GameSettings.BloomMatchVanilla = bloom_match_vanilla ? 1u : 0u;
-         reshade::set_config_value(runtime, NAME, "BloomMatchVanilla", cb_luma_global_settings.GameSettings.BloomMatchVanilla);
+         reshade::set_config_value(runtime, NAME, "BloomHDRRange", cb_luma_global_settings.GameSettings.BloomHDRRange);
          device_data.cb_luma_global_settings_dirty = true;
       }
-      tooltip("On: bloom looks like the original game. Off: very bright lights and highlights bloom more strongly in HDR. Default on.",
-         "Clamps the bloom source to 1 and the bloom result to 2, like the original 8 bit buffers. Off feeds unclamped HDR values into the bloom chain. Default on.");
-      if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomMatchVanilla, default_luma_global_game_settings.BloomMatchVanilla, "BloomMatchVanilla", runtime))
+      if (!hdr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("SDR always uses the vanilla bloom range");
+      else
+         tooltip("0 = vanilla bloom range (bright sources clamped like the original 8 bit buffers), 1 = uncapped HDR bloom. In between, a soft shoulder.",
+            "0 = vanilla bloom range (bright sources clamped like the original 8 bit buffers), 1 = uncapped HDR bloom. In between, a soft shoulder.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomHDRRange, default_luma_global_game_settings.BloomHDRRange, "BloomHDRRange", runtime))
          device_data.cb_luma_global_settings_dirty = true;
+      ImGui::EndDisabled();
+      if (ImGui::SliderFloat("Strength##BloomStrength", &cb_luma_global_settings.GameSettings.BloomStrength, 0.f, 2.f, "%.2f"))
+      {
+         reshade::set_config_value(runtime, NAME, "BloomStrength", cb_luma_global_settings.GameSettings.BloomStrength);
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      tooltip("Bloom intensity. 1 = vanilla. Default 1.",
+         "Bloom intensity multiplier applied on top of the vanilla bloom result. 1 = vanilla. Default 1.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomStrength, default_luma_global_game_settings.BloomStrength, "BloomStrength", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
+      bool bloom_wide_blur = cb_luma_global_settings.GameSettings.BloomWideBlur != 0;
+      if (ImGui::Checkbox("Wide Blur##BloomWideBlur", &bloom_wide_blur))
+      {
+         cb_luma_global_settings.GameSettings.BloomWideBlur = bloom_wide_blur ? 1u : 0u;
+         reshade::set_config_value(runtime, NAME, "BloomWideBlur", cb_luma_global_settings.GameSettings.BloomWideBlur);
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      tooltip("Wider, softer 9 tap gaussian glow instead of the game's 5 tap blur.",
+         "Wider, softer 9 tap gaussian glow instead of the game's 5 tap blur.");
+      if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomWideBlur, default_luma_global_game_settings.BloomWideBlur, "BloomWideBlur", runtime))
+         device_data.cb_luma_global_settings_dirty = true;
+      // Emissive Boost is HDR only, like HDR Range
+      ImGui::BeginDisabled(!hdr);
+      // With Auto on, the slider is disabled and shows the applied (automatic) value
+      float emissive_shown = g_emissive_boost_auto ? cb_luma_global_settings.GameSettings.EmissiveBoost : g_emissive_boost_user;
+      ImGui::BeginDisabled(g_emissive_boost_auto);
+      if (ImGui::SliderFloat("Emissive Boost##EmissiveBoost", &emissive_shown, 1.f, 4.f, "%.2f"))
+      {
+         g_emissive_boost_user = emissive_shown;
+         reshade::set_config_value(runtime, NAME, "EmissiveBoost", g_emissive_boost_user);
+         cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      ImGui::EndDisabled();
+      if (!hdr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("HDR only");
+      else
+         tooltip("Brightens glowing materials (neon, signs, lamps) using the game's per material glow mask. 1 = vanilla.",
+            "Brightens glowing materials (neon, signs, lamps) using the game's per material glow mask. 1 = vanilla.");
+      ImGui::SameLine();
+      const char* const emissive_auto_tooltip = "Auto scales the boost to your Peak Brightness so glowing materials keep the same relative brightness (2.0 at 1000 nits).";
+      if (ImGui::Checkbox("Auto##EmissiveBoostAuto", &g_emissive_boost_auto))
+      {
+         reshade::set_config_value(runtime, NAME, "EmissiveBoostAuto", uint32_t(g_emissive_boost_auto ? 1u : 0u));
+         cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
+         device_data.cb_luma_global_settings_dirty = true;
+      }
+      tooltip(emissive_auto_tooltip, emissive_auto_tooltip);
+      // Reset: the user's 2.0 with Auto on
+      if (!g_emissive_boost_auto || g_emissive_boost_user != 2.f)
+      {
+         ImGui::SameLine();
+         ImGui::PushID("EmissiveBoostReset");
+         if (ImGui::SmallButton(ICON_FK_UNDO))
+         {
+            g_emissive_boost_user = 2.f;
+            g_emissive_boost_auto = true;
+            reshade::set_config_value(runtime, NAME, "EmissiveBoost", g_emissive_boost_user);
+            reshade::set_config_value(runtime, NAME, "EmissiveBoostAuto", uint32_t(1u));
+            cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
+            device_data.cb_luma_global_settings_dirty = true;
+         }
+         ImGui::PopID();
+      }
+      ImGui::EndDisabled();
       ImGui::EndDisabled();
 
       // SDR Output: HDR output is already dithered

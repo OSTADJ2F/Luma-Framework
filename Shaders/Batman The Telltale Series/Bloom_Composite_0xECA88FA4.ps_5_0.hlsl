@@ -2,7 +2,9 @@
 // Vanilla decodes each RGBM mip (t1..t4) as rgb * 2 * a, sums them with the scene t0 * cb0[6].z and multiplies by cb0[6].y.
 // TONEMAP_TYPE == 0 is the exact vanilla dump.
 // TONEMAP_TYPE != 0 samples the mips with a bicubic B-spline (4 bilinear fetches, same kernel as Bloom.hlsl's bicubic upsample).
+// TONEMAP_TYPE != 0 multiplies the summed bloom by LumaSettings.GameSettings.BloomStrength (1 = vanilla) before adding the scene.
 // The filter runs on the encoded texels before the rgb * 2 * a decode, the same order as vanilla's bilinear sampling.
+// TONEMAP_TYPE != 0 also boosts the scene by EmissiveBoost where the full-res glow mask (t5 .x, optional) is high (Includes/EmissiveBoost.hlsl).
 
 #include "Includes/Common.hlsl"
 
@@ -23,6 +25,9 @@ Texture2D<float4> t3 : register(t3);
 Texture2D<float4> t4 : register(t4);
 
 #if TONEMAP_TYPE != 0
+#include "Includes/EmissiveBoost.hlsl"
+Texture2D<float4> t5 : register(t5); // Full-res glow mask, may be unbound (reads 0)
+
 // Cubic B-spline filter in 4 bilinear fetches. Same weights and fetch layout as the bicubic upsample in Shaders/Includes/Bloom.hlsl,
 // but takes the texture and sampler as arguments and reads the texel size from the texture.
 float4 sample_bspline4(Texture2D<float4> tex, SamplerState smp, float2 uv)
@@ -94,7 +99,9 @@ void main(
                + m4.rgb * (m4.w + m4.w);
 
   float3 scene = t0.Sample(s0, v0.xy).xyz;
-  float3 acc = bloom + scene * cb0[6].z;
+  float mask = t5.Load(int3(v1.xy, 0)).x;
+  scene = ApplyEmissiveBoost(scene, mask);
+  float3 acc = bloom * LumaSettings.GameSettings.BloomStrength + scene * cb0[6].z;
   o0.xyz = acc * cb0[6].y;
   o0.w = 1.0;
 #endif
