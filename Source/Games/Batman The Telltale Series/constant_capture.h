@@ -2,7 +2,7 @@
 
 // Motion vectors, stage a: the vertex shader constants of every scene draw, captured per frame and matched to the same draw of the last frame.
 // Nothing rendered changes: the constant buffers are only copied (the game's writes are redirected into our staging memory and copied on to the real buffer at its Unmap).
-// Development builds only (see "main.cpp").
+// Built in every build type: "main.cpp" registers its handlers in all builds (only the "mv.*" counters need DEVELOPMENT).
 
 #include <algorithm>
 #include <array>
@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,17 +49,14 @@ namespace ConstantCapture
    inline std::atomic<bool> g_xegtao_rewrite_enabled = false;
    inline std::atomic<uint32_t> g_xegtao_output_width = 0;
    inline std::atomic<uint32_t> g_xegtao_output_height = 0;
-   // The latest scene view constants with rows 5..7 (see "xegtao.h" ComputeView): row5, row6, row7 as 12 floats. Set by the recorded draws.
+   // The latest scene view constants with rows 5..7 (see "xegtao.h" ComputeView): row5, row6, row7 as 12 floats. Set by the scene draws, while wanted.
    inline float g_view_rows[12] = {};
    inline bool g_view_rows_valid = false;
+   // Whether the scene draws should capture "g_view_rows": set from the render thread once per frame, cleared once XeGTAO has used them
+   inline bool g_view_rows_wanted = true;
    // Set by the bloom prefilter draw: the draws after it are not scene draws
    inline bool g_bloom_prefilter_seen = false;
    inline uint32_t g_frame = 0;
-
-   // The last draw given to "OnDrawOrDispatch()": whether it was recorded (a scene draw), and its key and occurrence index
-   inline bool g_last_recorded = false;
-   inline uint64_t g_last_key = 0;
-   inline size_t g_last_occurrence = 0;
 
    // A constant buffer's CPU copy. "bytes" is its last known contents (ByteWidth long); "staging" is the memory the game writes
    // while it is mapped (a pointer into it is handed to the game, the real mapped pointer is never read).
@@ -76,21 +74,104 @@ namespace ConstantCapture
    inline std::mutex g_shadows_mutex;
    inline std::unordered_map<uint64_t, Shadow> g_shadows; // by raw ID3D11Buffer*
 
-   // One bound vertex shader constant buffer slot of a draw
+   // One bound vertex shader constant buffer slot of a draw. The rows are a range of the arena of the frame the record belongs to
+   // ("g_rows" for this frame's records, "g_previous_rows" for last frame's), empty without shadow data
    struct Slot
    {
       uint64_t buffer = 0; // raw ID3D11Buffer*, 0 if the slot is empty
       uint32_t first_constant = 0;
       uint32_t num_constants = 0;
-      std::vector<uint8_t> rows; // copy of the bound range (empty without shadow data)
+      uint32_t rows_offset = 0; // the copy of the bound range, in the arena
+      uint32_t rows_size = 0;   // its size in bytes (0 if none)
    };
    struct Record
    {
       std::array<Slot, kVertexSlots> slots;
+      uint64_t vertex_buffer = 0; // raw ID3D11Buffer* of the draw (the key is a hash of it)
+      uint64_t index_buffer = 0;  // raw ID3D11Buffer*, 0 if none
    };
    inline std::mutex g_records_mutex;
    inline std::unordered_map<uint64_t, std::vector<Record>> g_records;          // this frame, by key, in order of appearance
    inline std::unordered_map<uint64_t, std::vector<Record>> g_previous_records; // last frame
+   // The byte arenas of the records' rows: this frame's and last frame's. The current one is cleared (capacity kept) once per frame, in "OnPresent()"
+   inline std::vector<uint8_t> g_rows;
+   inline std::vector<uint8_t> g_previous_rows;
+
+   // Destroyed resources, queued by "OnDestroyResource()". Each list is drained by the first lock of its container after the queueing:
+   // DrainDestroyedShadows() under g_shadows_mutex, DrainDestroyedRecords() under g_records_mutex.
+   inline std::mutex g_destroyed_mutex;
+   inline std::vector<uint64_t> g_destroyed_shadows;
+   inline std::vector<uint64_t> g_destroyed_records;
+   inline std::atomic<bool> g_destroyed_shadows_pending = false;
+   inline std::atomic<bool> g_destroyed_records_pending = false;
+
+   // The "destroy_resource" event: a destroyed buffer's address can come back for another buffer. Takes only g_destroyed_mutex and makes no
+   // D3D call, so it is safe on any thread, including one that holds g_shadows_mutex or g_records_mutex.
+   inline void OnDestroyResource(reshade::api::device* /*device*/, reshade::api::resource resource)
+   {
+      if (resource.handle == 0)
+         return;
+      {
+         const std::lock_guard lock(g_destroyed_mutex);
+         g_destroyed_shadows.push_back(resource.handle);
+         g_destroyed_records.push_back(resource.handle);
+      }
+      g_destroyed_shadows_pending = true;
+      g_destroyed_records_pending = true;
+   }
+
+   // Caller holds g_shadows_mutex. Drops the shadows of destroyed buffers (a mapped one is kept: the game still writes into its staging memory).
+   inline void DrainDestroyedShadows()
+   {
+      if (!g_destroyed_shadows_pending.exchange(false))
+         return;
+      std::vector<uint64_t> destroyed;
+      {
+         const std::lock_guard lock(g_destroyed_mutex);
+         destroyed.swap(g_destroyed_shadows);
+      }
+      for (const uint64_t handle : destroyed)
+      {
+         const auto it = g_shadows.find(handle);
+         if (it != g_shadows.end() && !it->second.mapped)
+            g_shadows.erase(it);
+      }
+   }
+
+   // Caller holds g_records_mutex. Drops every key (this frame and last frame) with a record that uses a destroyed buffer as its vertex or
+   // index buffer. The whole key goes, not single records: removing one would shift the occurrence indices that the previous frame is matched by.
+   inline void DrainDestroyedRecords()
+   {
+      if (!g_destroyed_records_pending.exchange(false))
+         return;
+      std::vector<uint64_t> destroyed;
+      {
+         const std::lock_guard lock(g_destroyed_mutex);
+         destroyed.swap(g_destroyed_records);
+      }
+      const std::unordered_set<uint64_t> gone(destroyed.begin(), destroyed.end());
+      auto uses_gone = [&gone](const std::vector<Record>& records)
+      {
+         for (const Record& record : records)
+         {
+            if (gone.count(record.vertex_buffer) != 0 || gone.count(record.index_buffer) != 0)
+               return true;
+         }
+         return false;
+      };
+      for (auto* container : {&g_records, &g_previous_records})
+      {
+         for (auto it = container->begin(); it != container->end();)
+         {
+            if (!uses_gone(it->second))
+            {
+               ++it;
+               continue;
+            }
+            it = container->erase(it);
+         }
+      }
+   }
 
    // The buffer behind a resource handle if it is a constant buffer (nullptr otherwise)
    inline ID3D11Buffer* AsConstantBuffer(uint64_t handle, uint32_t& byte_width)
@@ -128,6 +209,7 @@ namespace ConstantCapture
       if (!AsConstantBuffer(resource.handle, byte_width) || offset >= byte_width)
          return;
       const std::lock_guard lock(g_shadows_mutex);
+      DrainDestroyedShadows();
       Shadow& shadow = g_shadows[resource.handle];
       if (shadow.bytes.size() != byte_width)
       {
@@ -194,6 +276,7 @@ namespace ConstantCapture
    inline void OnUnmapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource resource)
    {
       const std::lock_guard lock(g_shadows_mutex);
+      DrainDestroyedShadows();
       const auto it = g_shadows.find(resource.handle);
       if (it == g_shadows.end() || !it->second.mapped)
          return;
@@ -217,6 +300,7 @@ namespace ConstantCapture
       if (!AsConstantBuffer(resource.handle, byte_width))
          return false;
       const std::lock_guard lock(g_shadows_mutex);
+      DrainDestroyedShadows();
       Shadow& shadow = g_shadows[resource.handle];
       if (shadow.bytes.size() != byte_width)
       {
@@ -237,11 +321,10 @@ namespace ConstantCapture
       return seed ^ (value + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2));
    }
 
-   // Called for every draw and dispatch ("OnDrawOrDispatch()"), before anything else there. Records the draws with a depth-stencil view
-   // bound that come before the bloom prefilter. Doesn't change any state (the bindings are only queried).
+   // Called for every draw and dispatch ("OnDrawOrDispatch()"), before anything else there. Captures the view constants (rows 5..7 of the vertex
+   // constant buffer 0) of the draws with a depth-stencil view bound that come before the bloom prefilter, while "g_view_rows_wanted". Changes no state.
    inline void OnDrawOrDispatch(ID3D11DeviceContext* native_device_context, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes)
    {
-      g_last_recorded = false;
       if (!native_device_context)
          return;
       if (original_shader_hashes.Contains(kBloomPrefilterPixelShader, reshade::api::shader_stage::pixel))
@@ -249,7 +332,7 @@ namespace ConstantCapture
          g_bloom_prefilter_seen = true;
          return;
       }
-      if (g_bloom_prefilter_seen || (stages & reshade::api::shader_stage::vertex) == 0)
+      if (g_bloom_prefilter_seen || (stages & reshade::api::shader_stage::vertex) == 0 || !g_view_rows_wanted)
          return;
 
       ComPtr<ID3D11DepthStencilView> dsv;
@@ -261,6 +344,53 @@ namespace ConstantCapture
       if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context_1.put()))))
          return;
 
+      // The vertex constant buffer 0 (the reference is released below)
+      ID3D11Buffer* buffer = nullptr;
+      UINT first_constant = 0;
+      UINT num_constants = 0;
+      context_1->VSGetConstantBuffers1(0, 1, &buffer, &first_constant, &num_constants);
+      if (!buffer)
+         return;
+
+      {
+         const std::lock_guard lock(g_shadows_mutex);
+         DrainDestroyedShadows();
+         const auto shadow_it = g_shadows.find(uint64_t(uintptr_t(buffer)));
+         if (shadow_it != g_shadows.end() && shadow_it->second.valid)
+         {
+            const std::vector<uint8_t>& bytes = shadow_it->second.bytes;
+            const size_t begin = (std::min)(size_t(first_constant) * 16, bytes.size());
+            const size_t end = (std::min)(begin + size_t(num_constants) * 16, bytes.size());
+            // XeGTAO: the view constants of this draw (rows 5..7 of its bound range), the latest valid ones are kept (see "xegtao.h")
+            if (end - begin >= 8 * 16)
+            {
+               std::memcpy(g_view_rows, bytes.data() + begin + 5 * 16, sizeof(g_view_rows));
+               g_view_rows_valid = true;
+            }
+         }
+      }
+
+      buffer->Release();
+   }
+
+   // The previous frame's rows of a draw (see "RecordDraw()"): per vertex slot, the range of "bytes" that holds them
+   struct PreviousConstants
+   {
+      struct Slot
+      {
+         uint32_t offset = 0, size = 0; // in "bytes"
+         bool has_previous = false;     // the draw's record of the last frame has rows for the slot
+         bool same_as_current = false;  // and they are the same bytes as this draw's current rows of the slot
+      };
+      Slot slots[kVertexSlots];
+      std::vector<uint8_t> bytes;
+   };
+
+   // Records a scene draw (its vertex shader hash, vertex and index buffers, and the vertex constant buffers bound at the call), and fills "out" with the
+   // previous frame's rows of the same draw: the record at the same key (vertex shader, vertex and index buffers with their offsets) and occurrence index.
+   // "out" is copied under g_records_mutex: nothing in it refers to the internal storage. Only the caller's thread records draws (see "motion_vectors.h").
+   inline void RecordDraw(ID3D11DeviceContext1* context_1, uint32_t vertex_shader_hash, PreviousConstants& out)
+   {
       // Bound state, queried (each returned reference is released below)
       ID3D11Buffer* cb_buffers[kVertexSlots] = {};
       UINT cb_first_constant[kVertexSlots] = {};
@@ -269,17 +399,15 @@ namespace ConstantCapture
       ID3D11Buffer* vertex_buffer = nullptr;
       UINT vertex_stride = 0;
       UINT vertex_offset = 0;
-      native_device_context->IAGetVertexBuffers(0, 1, &vertex_buffer, &vertex_stride, &vertex_offset);
+      context_1->IAGetVertexBuffers(0, 1, &vertex_buffer, &vertex_stride, &vertex_offset);
       ID3D11Buffer* index_buffer = nullptr;
       DXGI_FORMAT index_format = DXGI_FORMAT_UNKNOWN;
       UINT index_offset = 0;
-      native_device_context->IAGetIndexBuffer(&index_buffer, &index_format, &index_offset);
-
-      const uint32_t vertex_shader = original_shader_hashes.vertex_shaders[0];
+      context_1->IAGetIndexBuffer(&index_buffer, &index_format, &index_offset);
 
       // Draw args are not passed to this callback: the key is the shaders and the vertex and index buffers with their offsets, and
       // draws that share it are told apart by their order in the frame.
-      uint64_t key = HashCombine(vertex_shader, uint64_t(uintptr_t(vertex_buffer)));
+      uint64_t key = HashCombine(uint64_t(vertex_shader_hash), uint64_t(uintptr_t(vertex_buffer)));
       key = HashCombine(key, vertex_offset);
       key = HashCombine(key, uint64_t(uintptr_t(index_buffer)));
       key = HashCombine(key, index_offset);
@@ -290,7 +418,7 @@ namespace ConstantCapture
 #if DEVELOPMENT
       {
          const std::shared_lock lock(s_mutex_shader_objects);
-         const auto shader_it = shader_cache.find(vertex_shader);
+         const auto shader_it = shader_cache.find(vertex_shader_hash);
          if (shader_it != shader_cache.end() && shader_it->second)
          {
             for (UINT i = 0; i < kVertexSlots; i++)
@@ -299,11 +427,19 @@ namespace ConstantCapture
       }
 #endif
 
+      // The rows of the bound ranges are copied to this thread's scratch first (the arenas are only written under g_records_mutex)
+      thread_local std::vector<uint8_t> rows;
+      rows.clear();
       Record record;
+      record.vertex_buffer = uint64_t(uintptr_t(vertex_buffer));
+      record.index_buffer = uint64_t(uintptr_t(index_buffer));
+      size_t row_begin[kVertexSlots] = {}; // in "rows"
+      size_t row_size[kVertexSlots] = {};
       bool slot_no_shadow[kVertexSlots] = {}; // dynamic constant buffers the shader declares, bound without shadow data
       uint32_t static_bound = 0;              // non-dynamic ones (DEFAULT/IMMUTABLE) bound without shadow data
       {
          const std::lock_guard lock(g_shadows_mutex);
+         DrainDestroyedShadows();
          for (UINT i = 0; i < kVertexSlots; i++)
          {
             Slot& slot = record.slots[i];
@@ -331,7 +467,10 @@ namespace ConstantCapture
             const std::vector<uint8_t>& bytes = shadow_it->second.bytes;
             const size_t begin = (std::min)(size_t(cb_first_constant[i]) * 16, bytes.size());
             const size_t end = (std::min)(begin + size_t(cb_num_constants[i]) * 16, bytes.size());
-            slot.rows.assign(bytes.data() + begin, bytes.data() + end);
+            row_begin[i] = rows.size();
+            row_size[i] = end - begin;
+            if (row_size[i] != 0)
+               rows.insert(rows.end(), bytes.data() + begin, bytes.data() + end);
          }
       }
 
@@ -345,25 +484,46 @@ namespace ConstantCapture
       if (index_buffer)
          index_buffer->Release();
 
-      // XeGTAO: the view constants of this draw (rows 5..7 of its vertex constant buffer), the latest valid ones are kept (see "xegtao.h")
-      if (record.slots[0].rows.size() >= 8 * 16)
-      {
-         std::memcpy(g_view_rows, record.slots[0].rows.data() + 5 * 16, sizeof(g_view_rows));
-         g_view_rows_valid = true;
-      }
-
       {
          const std::lock_guard lock(g_records_mutex);
+         DrainDestroyedRecords();
          std::vector<Record>& same_key = g_records[key];
          const size_t occurrence = same_key.size();
          const auto previous_it = g_previous_records.find(key);
-         if (previous_it != g_previous_records.end() && previous_it->second.size() > occurrence)
+         const bool has_previous_record = previous_it != g_previous_records.end() && previous_it->second.size() > occurrence;
+         if (has_previous_record)
             g_prev_found_frame++;
+
+         // The previous frame's rows of this draw, copied out (and whether they are the current ones)
+         out.bytes.clear();
+         for (UINT i = 0; i < kVertexSlots; i++)
+         {
+            out.slots[i] = PreviousConstants::Slot{};
+            if (!has_previous_record)
+               continue;
+            const Slot& previous_slot = previous_it->second[occurrence].slots[i];
+            if (previous_slot.rows_size == 0)
+               continue;
+            const uint8_t* previous_rows = g_previous_rows.data() + previous_slot.rows_offset;
+            PreviousConstants::Slot& out_slot = out.slots[i];
+            out_slot.has_previous = true;
+            out_slot.offset = uint32_t(out.bytes.size());
+            out_slot.size = previous_slot.rows_size;
+            out.bytes.insert(out.bytes.end(), previous_rows, previous_rows + previous_slot.rows_size);
+            out_slot.same_as_current = row_size[i] == previous_slot.rows_size && std::memcmp(rows.data() + row_begin[i], previous_rows, row_size[i]) == 0;
+         }
+
+         // This draw's record: its rows go to this frame's arena
+         for (UINT i = 0; i < kVertexSlots; i++)
+         {
+            Slot& slot = record.slots[i];
+            slot.rows_offset = uint32_t(g_rows.size());
+            slot.rows_size = uint32_t(row_size[i]);
+            if (row_size[i] != 0)
+               g_rows.insert(g_rows.end(), rows.data() + row_begin[i], rows.data() + row_begin[i] + row_size[i]);
+         }
          same_key.push_back(std::move(record));
          g_records_frame++;
-         g_last_recorded = true;
-         g_last_key = key;
-         g_last_occurrence = occurrence;
          for (UINT i = 0; i < kVertexSlots; i++)
          {
             if (slot_no_shadow[i])
@@ -373,19 +533,6 @@ namespace ConstantCapture
       }
    }
 
-   // The previous frame's record of the last draw, if it was recorded and last frame had one at the same occurrence (false otherwise)
-   inline bool GetPreviousRecordOfLastDraw(Record* out)
-   {
-      if (!g_last_recorded)
-         return false;
-      const std::lock_guard lock(g_records_mutex);
-      const auto it = g_previous_records.find(g_last_key);
-      if (it == g_previous_records.end() || it->second.size() <= g_last_occurrence)
-         return false;
-      *out = it->second[g_last_occurrence];
-      return true;
-   }
-
    // The camera view projection of this frame: cb0 rows 0-3 of the scene draws as their vertex shader reads them (clip = x * row0 + y * row1 +
    // z * row2 + row3), "current" from this frame's records and "previous" from the same draw's record of the last frame. The draws don't say which
    // rows are their camera (group B draws use rows 12-15), so the 64 bytes most draws with a previous record have are taken (the camera is shared
@@ -393,10 +540,12 @@ namespace ConstantCapture
    inline bool GetCameraViewProjections(float current[16], float previous[16])
    {
       constexpr size_t kBlockBytes = 64;
+      using Block = std::array<uint8_t, kBlockBytes>;
       // Current block -> the number of draws with it, and the previous block of the first of them
-      std::map<std::vector<uint8_t>, std::pair<uint32_t, std::vector<uint8_t>>> blocks;
+      std::map<Block, std::pair<uint32_t, Block>> blocks;
       {
          const std::lock_guard lock(g_records_mutex);
+         DrainDestroyedRecords();
          for (const auto& [key, records] : g_records)
          {
             const auto previous_it = g_previous_records.find(key);
@@ -406,16 +555,18 @@ namespace ConstantCapture
             {
                const Slot& slot = records[i].slots[0];
                const Slot& previous_slot = previous_it->second[i].slots[0];
-               if (slot.rows.size() < kBlockBytes || previous_slot.rows.size() < kBlockBytes)
+               if (slot.rows_size < kBlockBytes || previous_slot.rows_size < kBlockBytes)
                   continue;
-               auto& entry = blocks[std::vector<uint8_t>(slot.rows.begin(), slot.rows.begin() + kBlockBytes)];
+               Block block = {};
+               std::memcpy(block.data(), g_rows.data() + slot.rows_offset, kBlockBytes);
+               auto& entry = blocks[block];
                if (entry.first++ == 0)
-                  entry.second.assign(previous_slot.rows.begin(), previous_slot.rows.begin() + kBlockBytes);
+                  std::memcpy(entry.second.data(), g_previous_rows.data() + previous_slot.rows_offset, kBlockBytes);
             }
          }
       }
-      const std::vector<uint8_t>* best_current = nullptr;
-      const std::vector<uint8_t>* best_previous = nullptr;
+      const Block* best_current = nullptr;
+      const Block* best_previous = nullptr;
       uint32_t best_count = 0;
       for (const auto& [block, entry] : blocks)
       {
@@ -439,6 +590,7 @@ namespace ConstantCapture
       uint32_t shadows_with_data = 0;
       {
          const std::lock_guard lock(g_shadows_mutex);
+         DrainDestroyedShadows();
          for (auto it = g_shadows.begin(); it != g_shadows.end();)
          {
             if (it->second.valid)
@@ -452,8 +604,22 @@ namespace ConstantCapture
       }
       {
          const std::lock_guard lock(g_records_mutex);
-         g_previous_records = std::move(g_records);
-         g_records.clear();
+         DrainDestroyedRecords();
+         // This frame's records and rows become the previous ones. The map and arena they replace are reused for the new frame.
+         std::swap(g_previous_records, g_records);
+         std::swap(g_previous_rows, g_rows);
+         g_rows.clear();
+         // Entries not used in the last frame are dropped; the others keep their vectors' capacity
+         for (auto it = g_records.begin(); it != g_records.end();)
+         {
+            if (it->second.empty())
+            {
+               it = g_records.erase(it);
+               continue;
+            }
+            it->second.clear();
+            ++it;
+         }
       }
 
       g_cb_shadows_last_frame = shadows_with_data;

@@ -233,9 +233,9 @@ namespace BatmanXeGTAO
       }
       D3D11_TEXTURE2D_DESC desc = {};
       depth_texture->GetDesc(&desc);
-      if (desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS && desc.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+      if (desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS)
       {
-         Fail(std::format("scene depth format {} not supported (expected R32G8X24 typeless or D32S8, {}x{}, samples {})", int(desc.Format), desc.Width, desc.Height, desc.SampleDesc.Count));
+         Fail(std::format("scene depth format {} not supported (expected R32G8X24 typeless, {}x{}, samples {})", int(desc.Format), desc.Width, desc.Height, desc.SampleDesc.Count));
          return false;
       }
       const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
@@ -351,7 +351,7 @@ namespace BatmanXeGTAO
          context->CSSetShaderResources(0, 1, &srv);
          context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
          context->CSSetShader(denoise_fa0_cs, nullptr, 0);
-         context->Dispatch((width / 2 + 7) / 8, (height + 7) / 8, 1);
+         context->Dispatch(((width + 1) / 2 + 7) / 8, (height + 7) / 8, 1);
          context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
          context->CSSetShaderResources(0, 1, &null_srv);
       }
@@ -363,7 +363,7 @@ namespace BatmanXeGTAO
          context->CSSetShaderResources(0, 1, &srv);
          context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
          context->CSSetShader(denoise_fa1_cs, nullptr, 0);
-         context->Dispatch((width / 2 + 7) / 8, (height + 7) / 8, 1);
+         context->Dispatch(((width + 1) / 2 + 7) / 8, (height + 7) / 8, 1);
          context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
          context->CSSetShaderResources(0, 1, &null_srv);
       }

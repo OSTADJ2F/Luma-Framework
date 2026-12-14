@@ -602,7 +602,9 @@
     <ClInclude Include="constant_capture.h" />
     <ClInclude Include="dxbc.h" />
     <ClInclude Include="motion_vector_patch.h" />
+    <ClInclude Include="light_cap_patch.h" />
     <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="perf_timers.h" />
     <ClInclude Include="xegtao.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->

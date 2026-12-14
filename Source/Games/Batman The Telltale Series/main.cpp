@@ -20,11 +20,21 @@
 #define CHECK_GRAPHICS_API_COMPATIBILITY 1
 // AMD RCAS sharpening
 #define ENABLE_RCAS 1
+// Lifts the game's 4.0 per-material light clamp in the pixel shader bytecode as they are created (see "light_cap_patch.h")
+#define LUMA_PATCH_BYTECODE_SYNC 1
 
 #include "..\..\Core\core.hpp"
 #include "constant_capture.h"
 #include "motion_vectors.h"
 #include "xegtao.h"
+#include "perf_timers.h"
+#include "light_cap_patch.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -56,6 +66,10 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
 
    // The depth of this frame's scene draws (the DSV, remembered by "OnDrawOrDispatchBatman()"), read by DLSS
    ComPtr<ID3D11Resource> scene_depth_resource;
+
+   // "IsBackBuffer()": the last resource tested (raw, identity only) and its answer. Reset in "OnPresent()".
+   ID3D11Resource* back_buffer_tested = nullptr;
+   bool back_buffer_tested_answer = false;
 
    // UI separation (see "TryDrawUIOnUITexture()"): the game's scene grade ran this frame, so the draws to its scene or swapchain after it are UI.
    // "ui_scene_resource" is the target of that grade.
@@ -111,7 +125,7 @@ constexpr UINT hdr10_scene_slot = 64;
 // HDR off, a PQ swapchain would show a washed out picture, so SDR keeps a 16 bit float (scRGB) one, which Windows shows as SDR.
 bool g_output_hdr10_active = false; // What the swapchain was created with
 
-// RCAS sharpening strength applied after the game's anti-aliasing (0 = off), see "OnDrawOrDispatchBatman()"
+// RCAS sharpening strength applied after DLSS / FSR (0 = off), see "TryDrawDLSS()"
 float g_rcas_sharpness = 0.f;
 constexpr float default_rcas_sharpness = 0.f;
 
@@ -225,6 +239,7 @@ bool RunXeGTAO(ID3D11Device* native_device, ID3D11DeviceContext* native_device_c
       xegtao.view_depth_b = depth_b;
       xegtao.view_tan_x = tan_x;
       xegtao.view_tan_y = tan_y;
+      ConstantCapture::g_view_rows_wanted = false;
    }
    if (!xegtao.has_view)
    {
@@ -304,19 +319,71 @@ bool TryXeGTAOChain(ID3D11Device* native_device, ID3D11DeviceContext* native_dev
    return true;
 }
 
+// Whether the resource is a swapchain back buffer. One entry is cached (the last resource tested), reset each frame in "OnPresent()".
+bool IsBackBuffer(DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data, ID3D11Resource* resource)
+{
+   if (!resource)
+      return false;
+   if (resource == game_device_data.back_buffer_tested)
+      return game_device_data.back_buffer_tested_answer;
+   bool is_back_buffer = false;
+   {
+      const std::shared_lock lock(device_data.mutex);
+      is_back_buffer = device_data.back_buffers.contains((uint64_t)resource);
+   }
+   game_device_data.back_buffer_tested = resource;
+   game_device_data.back_buffer_tested_answer = is_back_buffer;
+   return is_back_buffer;
+}
+
+// XeGTAO: pixel shader hash -> the SRV slots (128 bits, two uint64_t) where the game's AO texture was found for that shader.
+// Draws come from one thread, and the slot is fixed by the shader, not by the device. Only shaders that matched are kept.
+std::unordered_map<uint32_t, std::array<uint64_t, 2>> g_xegtao_ao_slots_by_shader;
+
 // The lit scene's reads of the game's final AO texture go to XeGTAO's output (bound as the SRV of the same slot), for the draws before the bloom prefilter.
 // Off, or no XeGTAO output yet, or this frame's chain ran the game's own AO: nothing changes.
-void SwapGameAOSRVs(ID3D11DeviceContext* native_device_context, BatmanTheTelltaleSeriesGameDeviceData& game_device_data)
+void SwapGameAOSRVs(ID3D11DeviceContext* native_device_context, BatmanTheTelltaleSeriesGameDeviceData& game_device_data, uint32_t pixel_hash)
 {
    auto& xegtao = game_device_data.xegtao;
    if (!g_xegtao_enabled || !xegtao.produced || !xegtao.output_srv || !xegtao.game_ao_resource)
       return;
    if (xegtao.chain_ran && !xegtao.chain_ok)
       return;
-   ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-   native_device_context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srvs);
+   // No pixel shader (e.g. depth only): nothing reads SRVs
+   if (pixel_hash == 0xFFFFFFFF)
+      return;
+   static_assert(D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT == 128);
    ID3D11Resource* const game_ao = xegtao.game_ao_resource.get();
    ID3D11ShaderResourceView* const our_srv = xegtao.output_srv.get();
+
+   const auto known = g_xegtao_ao_slots_by_shader.find(pixel_hash);
+   if (known != g_xegtao_ao_slots_by_shader.end())
+   {
+      // Known shader: only the slots where it held the game's AO before
+      for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+      {
+         if ((known->second[i / 64] & (uint64_t(1) << (i % 64))) == 0)
+            continue;
+         ID3D11ShaderResourceView* srv = nullptr;
+         native_device_context->PSGetShaderResources(i, 1, &srv);
+         if (!srv)
+            continue;
+         ComPtr<ID3D11Resource> resource;
+         srv->GetResource(resource.put());
+         if (resource.get() == game_ao)
+         {
+            native_device_context->PSSetShaderResources(i, 1, &our_srv);
+            g_xegtao_swaps_frame++;
+         }
+         srv->Release();
+      }
+      return;
+   }
+
+   // Unknown shader: the full scan, remembering the slots that matched
+   ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   native_device_context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srvs);
+   std::array<uint64_t, 2> matched_slots = {};
    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
    {
       if (!srvs[i])
@@ -327,9 +394,13 @@ void SwapGameAOSRVs(ID3D11DeviceContext* native_device_context, BatmanTheTelltal
       {
          native_device_context->PSSetShaderResources(i, 1, &our_srv);
          g_xegtao_swaps_frame++;
+         matched_slots[i / 64] |= uint64_t(1) << (i % 64);
       }
       srvs[i]->Release();
    }
+   // Only a shader that matched is remembered: one that didn't keeps the full scan
+   if (matched_slots[0] != 0 || matched_slots[1] != 0)
+      g_xegtao_ao_slots_by_shader[pixel_hash] = matched_slots;
 }
 
 class BatmanTheTelltaleSeries final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
@@ -341,6 +412,30 @@ class BatmanTheTelltaleSeries final : public Game // Go view "Source/Core/includ
    }
 
 public:
+   // Lifts the game's 4.0 light clamp when the pixel shader is created (see "light_cap_patch.h"). The 12 bytes of three 4.0f are a cheap
+   // reject first: most shaders don't have them, so nothing is copied for them.
+   std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte* shader_object, size_t shader_object_size) override
+   {
+      if (type != reshade::api::pipeline_subobject_type::pixel_shader || !code || size < 12 || size % sizeof(uint32_t) != 0)
+         return nullptr;
+      constexpr uint32_t four_bits = std::bit_cast<uint32_t>(BatmanLightCap::kVanillaCap);
+      constexpr std::array<uint8_t, 12> four_x3 = {uint8_t(four_bits), uint8_t(four_bits >> 8), uint8_t(four_bits >> 16), uint8_t(four_bits >> 24), uint8_t(four_bits), uint8_t(four_bits >> 8), uint8_t(four_bits >> 16), uint8_t(four_bits >> 24), uint8_t(four_bits), uint8_t(four_bits >> 8), uint8_t(four_bits >> 16), uint8_t(four_bits >> 24)};
+      const auto* const code_bytes = reinterpret_cast<const uint8_t*>(code);
+      if (std::search(code_bytes, code_bytes + size, four_x3.begin(), four_x3.end()) == code_bytes + size)
+         return nullptr;
+      // "code" starts after the SHEX/SHDR version and length tokens, which "Lift" needs, so prepend them (length = total token count).
+      std::vector<uint8_t> program(size + 8);
+      const uint32_t program_header[2] = {0u, uint32_t((size + 8) / sizeof(uint32_t))};
+      std::memcpy(program.data(), program_header, 8);
+      std::memcpy(program.data() + 8, code, size);
+      if (BatmanLightCap::Lift(program.data(), program.size()) == 0)
+         return nullptr;
+      auto patched = std::make_unique<std::byte[]>(size);
+      std::memcpy(patched.get(), program.data() + 8, size);
+      std::atomic_ref<uint32_t>(BatmanLightCap::g_patched_shaders).fetch_add(1, std::memory_order_relaxed);
+      return patched;
+   }
+
    // You can define any data to initialize once here
    void OnInit(bool async) override
    {
@@ -365,6 +460,10 @@ public:
       Mcp::RegisterToggles({{"ao.xegtao", &g_xegtao_enabled}});
       Mcp::RegisterInts({{"ao.debug_view", &g_xegtao_debug_view, 0, 2}});
       Mcp::RegisterCounters({{"ao.xegtao_runs", &g_xegtao_runs_last_frame}, {"ao.cancelled", &g_xegtao_cancelled_last_frame}, {"ao.srv_swaps", &g_xegtao_swaps_last_frame}, {"ao.cb_rewrites", &ConstantCapture::g_cb_rewrites_last_frame}, {"ao.xegtao_fail", &g_xegtao_fail_last_frame}});
+      // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
+      Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
+      // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
+      Mcp::RegisterCounters({{"lightcap.patched_shaders", &BatmanLightCap::g_patched_shaders}});
       Mcp::RegisterTextures({{"batman.xegtao", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).xegtao.output_texture.get(); }}});
 #endif
       // The fill of the sentinel pixels before DLSS (see "Luma_Batman_MVFill.hlsl" and "BatmanMotionVectors::Fill()")
@@ -386,6 +485,7 @@ public:
          reshade::register_event<reshade::addon_event::update_buffer_region>(ConstantCapture::OnUpdateBufferRegion);
          reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipelineMotionVectors);
          reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineMotionVectors);
+         reshade::register_event<reshade::addon_event::destroy_resource>(ConstantCapture::OnDestroyResource);
       }
 
       // You can add shader defines that will end up in the advanced settings for users to modify here.
@@ -479,7 +579,7 @@ public:
    // (bound at "hdr10_scene_slot"). The UI isn't affected by this. The float scene is cleared after every present.
    // UI separation: the game's grade (tonemap, grade or passthrough) marks the start of its UI, whose draws (to the scene or the swapchain) are then drawn on Luma's UI texture,
    // which the display composition blends with its own paper white. Returns true if the draw was replaced (by the redirect).
-   bool TryDrawUIOnUITexture(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, std::function<void()>* original_draw_dispatch_func)
+   bool TryDrawUIOnUITexture(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanMotionVectors::DrawTargets& draw_targets, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, std::function<void()>* original_draw_dispatch_func)
    {
       BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       // Note: "is_custom_pass" is true for any draw whose shader Luma replaced (e.g. our tonemap), so it can't be used to skip draws here
@@ -502,10 +602,7 @@ public:
          if (is_patched_tonemap || original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
          {
             game_device_data.ui_scene_resource.reset();
-            ComPtr<ID3D11RenderTargetView> rtv;
-            native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
-            if (rtv)
-               rtv->GetResource(game_device_data.ui_scene_resource.put());
+            game_device_data.ui_scene_resource = draw_targets.Color0Resource(native_device_context); // a new reference (the struct owns its own)
             game_device_data.ui_phase = true;
             return false; // The grade itself isn't redirected
          }
@@ -515,39 +612,20 @@ public:
       if (!game_device_data.ui_phase || !original_draw_dispatch_func || !device_data.ui_texture_rtv || GetShaderDefineCompiledNumericalValue(UI_DRAW_TYPE_HASH) < 3 || original_shader_hashes.Contains(0xB63CFF4E, reshade::api::shader_stage::pixel))
          return false;
 
-      // The targets, released on every exit
-      struct RenderTargetsState
-      {
-         ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-         ID3D11DepthStencilView* dsv = nullptr;
-         ~RenderTargetsState()
-         {
-            for (ID3D11RenderTargetView* rtv : rtvs)
-            {
-               if (rtv)
-                  rtv->Release();
-            }
-            if (dsv)
-               dsv->Release();
-         }
-      } targets;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+      // The game's targets (owned by "draw_targets")
+      const auto& targets = draw_targets.Targets(native_device_context);
       if (!targets.rtvs[0])
          return false;
 
       // UI draws target the scene (the grade's target, or the float HDR10 scene) or the swapchain
-      ComPtr<ID3D11Resource> target_resource;
-      targets.rtvs[0]->GetResource(target_resource.put());
+      ID3D11Resource* const target_resource = draw_targets.Color0Resource(native_device_context);
       if (!target_resource)
          return false;
-      bool is_ui_target = target_resource.get() == game_device_data.ui_scene_resource.get();
+      bool is_ui_target = target_resource == game_device_data.ui_scene_resource.get();
       if (!is_ui_target && game_device_data.hdr10_scene_texture)
-         is_ui_target = target_resource.get() == static_cast<ID3D11Resource*>(game_device_data.hdr10_scene_texture.get());
+         is_ui_target = target_resource == static_cast<ID3D11Resource*>(game_device_data.hdr10_scene_texture.get());
       if (!is_ui_target)
-      {
-         const std::shared_lock lock(device_data.mutex);
-         is_ui_target = device_data.back_buffers.contains((uint64_t)target_resource.get());
-      }
+         is_ui_target = IsBackBuffer(device_data, game_device_data, target_resource);
       if (!is_ui_target)
          return false;
 
@@ -569,6 +647,14 @@ public:
             // The default blend state: no blending, all the channels written
             for (D3D11_RENDER_TARGET_BLEND_DESC& rt_desc : desc.RenderTarget)
                rt_desc.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+         }
+
+         // Without independent blending D3D11 applies RT0's blend to every target, so the patch below would leak onto the other targets
+         if (!desc.IndependentBlendEnable)
+         {
+            for (UINT i = 1; i < 8; i++)
+               desc.RenderTarget[i] = desc.RenderTarget[0];
+            desc.IndependentBlendEnable = TRUE;
          }
 
          D3D11_RENDER_TARGET_BLEND_DESC& rt = desc.RenderTarget[0];
@@ -683,39 +769,45 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
+      const BatmanPerf::Scope perf_total(BatmanPerf::DrawTotal);
+      BatmanPerf::CountDraw();
       // Motion vectors stage a: records the scene draws' vertex constants (reads only, see "constant_capture.h")
-      ConstantCapture::OnDrawOrDispatch(native_device_context, stages, original_shader_hashes);
+      {
+         const BatmanPerf::Scope perf(BatmanPerf::Capture);
+         ConstantCapture::OnDrawOrDispatch(native_device_context, stages, original_shader_hashes);
+      }
       // XeGTAO: the game's AO texture reads of the lit scene go to our output (before the motion vector draw below), and the AO chain is replaced
       // Only before the post process: 0x1AD1137A is also the depth of field's downsample after the bloom prefilter
       if ((stages & reshade::api::shader_stage::all_graphics) != 0 && !ConstantCapture::g_bloom_prefilter_seen)
       {
          if (TryXeGTAOChain(native_device, native_device_context, device_data, GetGameDeviceData(device_data), original_shader_hashes))
             return DrawOrDispatchOverrideType::Skip;
-         SwapGameAOSRVs(native_device_context, GetGameDeviceData(device_data));
+         SwapGameAOSRVs(native_device_context, GetGameDeviceData(device_data), original_shader_hashes.pixel_shaders[0]);
       }
       // Before any early return below: the skinning dispatch's previous frame copy is taken before the dispatch runs (the dispatch itself isn't changed)
       if (original_shader_hashes.Contains(0xCA3E1CA3, reshade::api::shader_stage::compute))
          CopySkinnedPreviousVertices(native_device, native_device_context, device_data);
 
-      if (TryDrawUIOnUITexture(native_device, native_device_context, device_data, stages, original_shader_hashes, is_custom_pass, original_draw_dispatch_func))
+      // The game's output merger state of this draw: queried once, shared by the UI redirect, the HDR10 check and the motion vectors (until the targets change)
+      BatmanMotionVectors::DrawTargets draw_targets;
+      bool ui_drawn = false;
+      {
+         const BatmanPerf::Scope perf(BatmanPerf::UI);
+         ui_drawn = TryDrawUIOnUITexture(native_device, native_device_context, device_data, draw_targets, stages, original_shader_hashes, is_custom_pass, original_draw_dispatch_func);
+      }
+      if (ui_drawn)
          return DrawOrDispatchOverrideType::Replaced;
 
       if (!g_output_hdr10_active || !original_draw_dispatch_func || (stages & reshade::api::shader_stage::all_graphics) == 0)
-         return OnDrawOrDispatchBatman(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
+         return OnDrawOrDispatchBatman(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func, draw_targets);
 
-      ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-      ID3D11DepthStencilView* dsv = nullptr;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+      const auto& targets = draw_targets.Targets(native_device_context);
       bool targeting_swapchain = false;
       ComPtr<ID3D11Texture2D> back_buffer;
-      if (rtvs[0])
+      if (targets.rtvs[0])
       {
-         ComPtr<ID3D11Resource> render_target;
-         rtvs[0]->GetResource(render_target.put());
-         {
-            const std::shared_lock lock(device_data.mutex);
-            targeting_swapchain = render_target && device_data.back_buffers.contains((uint64_t)render_target.get());
-         }
+         ID3D11Resource* const render_target = draw_targets.Color0Resource(native_device_context);
+         targeting_swapchain = render_target && IsBackBuffer(device_data, GetGameDeviceData(device_data), render_target);
          if (targeting_swapchain)
             render_target->QueryInterface(IID_PPV_ARGS(back_buffer.put()));
       }
@@ -724,7 +816,7 @@ public:
       ID3D11RenderTargetView* const scene_rtv = targeting_swapchain && back_buffer ? GetHDR10SceneRTV(native_device, device_data, back_buffer.get()) : nullptr;
       if (!scene_rtv)
       {
-         result = OnDrawOrDispatchBatman(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
+         result = OnDrawOrDispatchBatman(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func, draw_targets);
       }
       else
       {
@@ -732,11 +824,13 @@ public:
          ID3D11ShaderResourceView* const null_srv = nullptr;
          native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &null_srv);
          ID3D11RenderTargetView* redirected_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-         std::copy(std::begin(rtvs), std::end(rtvs), redirected_rtvs);
+         std::copy(std::begin(targets.rtvs), std::end(targets.rtvs), redirected_rtvs);
          redirected_rtvs[0] = scene_rtv;
-         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, redirected_rtvs, dsv);
+         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, redirected_rtvs, targets.dsv);
 
-         result = OnDrawOrDispatchBatman(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func);
+         // The bound targets are the redirected ones now: a new DrawTargets describes them (the shared one keeps the game's, for the restore below)
+         BatmanMotionVectors::DrawTargets redirected_targets;
+         result = OnDrawOrDispatchBatman(native_device, native_device_context, cmd_list_data, device_data, stages, original_shader_hashes, is_custom_pass, updated_cbuffers, original_draw_dispatch_func, redirected_targets);
          if (result == DrawOrDispatchOverrideType::None)
          {
             // What the core does before the draws it lets through (see "OnDraw_Custom()")
@@ -751,7 +845,7 @@ public:
          }
 
          // Back to the game's render targets, and the float scene to the composition
-         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+         native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, targets.dsv);
          ID3D11ShaderResourceView* const scene_srv = GetGameDeviceData(device_data).hdr10_scene_srv.get();
          native_device_context->PSSetShaderResources(hdr10_scene_slot, 1, &scene_srv);
 
@@ -765,14 +859,6 @@ public:
             composition->second = hdr10_composition->second;
          }
       }
-
-      for (ID3D11RenderTargetView* rtv : rtvs)
-      {
-         if (rtv)
-            rtv->Release();
-      }
-      if (dsv)
-         dsv->Release();
       return result;
    }
 
@@ -1030,14 +1116,14 @@ public:
       return true;
    }
 
-   DrawOrDispatchOverrideType OnDrawOrDispatchBatman(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
+   DrawOrDispatchOverrideType OnDrawOrDispatchBatman(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func, BatmanMotionVectors::DrawTargets& draw_targets)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
       // Scene draws (the same target test as the motion vector draws, see "IsSceneDraw()" in "motion_vectors.h"): the scene's depth is remembered for DLSS
       const bool is_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
       ComPtr<ID3D11Resource> scene_depth;
-      const bool scene_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, device_data, scene_depth);
+      const bool scene_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
       if (scene_draw)
          game_device_data.scene_depth_resource = scene_depth;
 
@@ -1065,8 +1151,12 @@ public:
 
       bool replaced = false;
       // Motion vectors: the scene draw is drawn again with the motion vector shaders (b9 stays zero: the motion vectors are unjittered)
-      if (is_draw && BatmanMotionVectors::TryDraw(native_device, native_device_context, cmd_list_data, device_data, game_device_data.batman_mv, game_device_data.skinned_previous, original_shader_hashes, original_draw_dispatch_func))
-         replaced = true;
+      if (is_draw)
+      {
+         const BatmanPerf::Scope perf(BatmanPerf::MotionVectors);
+         if (BatmanMotionVectors::TryDraw(native_device, native_device_context, cmd_list_data, device_data, draw_targets, game_device_data.batman_mv, game_device_data.skinned_previous, original_shader_hashes, original_draw_dispatch_func))
+            replaced = true;
+      }
       if (!replaced && jittered)
       {
          (*original_draw_dispatch_func)();
@@ -1129,6 +1219,8 @@ public:
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
       ConstantCapture::OnPresent();
+      ConstantCapture::g_view_rows_wanted = g_xegtao_enabled;
+      BatmanPerf::OnPresent();
       auto& game_device_data = GetGameDeviceData(device_data);
       BatmanMotionVectors::OnPresent(game_device_data.batman_mv);
       game_device_data.scene_depth_resource.reset();
@@ -1137,6 +1229,8 @@ public:
       game_device_data.ui_phase = false;
       game_device_data.mask_composite_drawn = false;
       game_device_data.ui_scene_resource.reset();
+      game_device_data.back_buffer_tested = nullptr;
+      game_device_data.back_buffer_tested_answer = false;
 
       // XeGTAO: the chain's state of this frame, the counters of the finished frame, and the lit scene's AO constant rewrite for the next frame
       // (on only while XeGTAO is enabled and has produced an output)
@@ -1155,8 +1249,6 @@ public:
       // DLSS: this frame's sub-pixel jitter for the scene draws of the next frame (picked once per frame, only if DLSS drew this frame)
       g_dlss_jitter_x = 0.f;
       g_dlss_jitter_y = 0.f;
-      cb_luma_global_settings.GameSettings.SRJitterX = 0.f;
-      cb_luma_global_settings.GameSettings.SRJitterY = 0.f;
       const SR::Type sr_type = device_data.sr_type;
       const bool sr_drawn = device_data.has_drawn_sr && sr_type != SR::Type::None && !device_data.sr_suppressed;
       if (sr_drawn)
@@ -1340,8 +1432,8 @@ public:
       ImGui::SeparatorText("Sharpening");
       if (ImGui::SliderFloat("Sharpening##RCASSharpness", &g_rcas_sharpness, 0.f, 1.f, "%.2f"))
          reshade::set_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
-      tooltip("Sharpens the image after anti-aliasing and upscaling. 0 is off.",
-         "AMD FidelityFX RCAS after DLSS / FSR / TAA. 0 = off.");
+      tooltip("Sharpens the image after DLSS / FSR. Has no effect when Super Resolution is off. 0 is off.",
+         "AMD FidelityFX RCAS after DLSS / FSR (not applied without them). 0 = off.");
       DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
 
       ImGui::NewLine();
@@ -1435,9 +1527,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       texture_format_upgrades_lut_dimensions = LUTDimensions::_2D;
       // In case the textures failed to upgrade, tweak the filtering conditions to be more lenient (e.g. aspect ratio checks etc).
       texture_format_upgrades_2d_size_filters = 0 | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainResolution | (uint32_t)TextureFormatUpgrades2DSizeFilters::SwapchainAspectRatio;
-
-      // Update samplers to override the mip bias
-      enable_samplers_upgrade = false;
 
 #if DEVELOPMENT // If you want to track any shader names over time, you can hardcode them here by hash (they can be a useful reference in the pipeline)
       forced_shader_names.emplace(std::stoul("FD2925B4", nullptr, 16), "Tracked Shader Name");

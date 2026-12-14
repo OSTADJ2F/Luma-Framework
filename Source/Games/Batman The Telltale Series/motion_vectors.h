@@ -19,7 +19,9 @@
 #include <vector>
 
 #include "constant_capture.h"
+#include "light_cap_patch.h"
 #include "motion_vector_patch.h"
+#include "perf_timers.h"
 
 namespace BatmanMotionVectors
 {
@@ -118,7 +120,8 @@ namespace BatmanMotionVectors
       struct AugmentedLayout
       {
          ComPtr<ID3D11InputLayout> original;
-         ComPtr<ID3D11InputLayout> augmented; // null if it couldn't be created
+         ComPtr<ID3D11InputLayout> augmented; // null if it couldn't be created, or if the source element isn't in the original layout
+         UINT source_input_slot = 0;          // the source element's InputSlot (read by TryDraw), valid when "augmented" is set
       };
       std::map<std::pair<ID3D11InputLayout*, uint32_t>, AugmentedLayout> input_layouts;
       // The pipeline capture (own mutex)
@@ -164,6 +167,87 @@ namespace BatmanMotionVectors
       }
    };
 
+   // The output merger's state of the draw being recorded: each accessor queries D3D on its first call only, and the struct releases what it got.
+   // Valid only while the context's render targets and depth state are the ones it was filled from (fill it before the mod changes them, or use a new one).
+   struct DrawTargets
+   {
+      DrawTargets() = default;
+      DrawTargets(const DrawTargets&) = delete;
+      DrawTargets& operator=(const DrawTargets&) = delete;
+
+      // All 8 RTVs and the DSV
+      const NativeTargets& Targets(ID3D11DeviceContext* native_device_context)
+      {
+         if (!targets_filled)
+         {
+            native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+            targets_filled = true;
+         }
+         return targets;
+      }
+
+      // RT0's resource (null without RT0)
+      ID3D11Resource* Color0Resource(ID3D11DeviceContext* native_device_context)
+      {
+         if (!color0_resource_filled)
+         {
+            color0_resource_filled = true;
+            const NativeTargets& current = Targets(native_device_context);
+            if (current.rtvs[0])
+               current.rtvs[0]->GetResource(color0_resource.put());
+         }
+         return color0_resource.get();
+      }
+
+      // RT0's desc if its resource is a 2D texture, else null
+      const D3D11_TEXTURE2D_DESC* Color0Desc(ID3D11DeviceContext* native_device_context)
+      {
+         if (!color0_desc_filled)
+         {
+            color0_desc_filled = true;
+            if (ID3D11Resource* resource = Color0Resource(native_device_context))
+            {
+               ComPtr<ID3D11Texture2D> texture;
+               if (SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(texture.put()))))
+               {
+                  texture->GetDesc(&color0_desc);
+                  has_color0_desc = true;
+               }
+            }
+         }
+         return has_color0_desc ? &color0_desc : nullptr;
+      }
+
+      // The depth test of the depth state (a null state is the default one: depth on)
+      bool DepthTestEnabled(ID3D11DeviceContext* native_device_context)
+      {
+         if (!depth_test_filled)
+         {
+            depth_test_filled = true;
+            ComPtr<ID3D11DepthStencilState> depth_state;
+            UINT stencil_ref = 0;
+            native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
+            D3D11_DEPTH_STENCIL_DESC depth_desc = {};
+            depth_desc.DepthEnable = TRUE;
+            if (depth_state.get())
+               depth_state->GetDesc(&depth_desc);
+            depth_test_enabled = depth_desc.DepthEnable != FALSE;
+         }
+         return depth_test_enabled;
+      }
+
+   private:
+      NativeTargets targets;
+      ComPtr<ID3D11Resource> color0_resource;
+      D3D11_TEXTURE2D_DESC color0_desc = {};
+      bool has_color0_desc = false;
+      bool depth_test_enabled = false;
+      bool targets_filled = false;
+      bool color0_resource_filled = false;
+      bool color0_desc_filled = false;
+      bool depth_test_filled = false;
+   };
+
    // Native references of the vertex shader constant buffers of a range of slots (the getter AddRefs them)
    template <UINT Count>
    struct BoundConstantBuffers
@@ -185,32 +269,20 @@ namespace BatmanMotionVectors
    // The target's size is the output's. Recreated on a size change, cleared (once per frame) by the caller.
    // Whether the draw being recorded is a scene draw: RT0 at the output size and single sampled, no motion vector target, a depth stencil view with the depth test on.
    // Its depth resource is returned in "depth". Same target test as "TryDraw()" (without its other refusals, e.g. blending, which only the motion vector draw has).
-   inline bool IsSceneDraw(ID3D11DeviceContext* native_device_context, DeviceData& device_data, ComPtr<ID3D11Resource>& depth)
+   inline bool IsSceneDraw(ID3D11DeviceContext* native_device_context, DrawTargets& draw_targets, DeviceData& device_data, ComPtr<ID3D11Resource>& depth)
    {
       depth.reset();
-      NativeTargets targets;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+      const NativeTargets& targets = draw_targets.Targets(native_device_context);
       if (!targets.rtvs[0] || !targets.dsv || targets.rtvs[kLayout.target_slot])
          return false;
-      ComPtr<ID3D11Resource> color_resource;
-      targets.rtvs[0]->GetResource(color_resource.put());
-      ComPtr<ID3D11Texture2D> color;
-      if (!color_resource.get() || FAILED(color_resource->QueryInterface(IID_PPV_ARGS(color.put()))))
+      const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
+      if (!color_desc)
          return false;
-      D3D11_TEXTURE2D_DESC color_desc = {};
-      color->GetDesc(&color_desc);
       const UINT width = UINT(device_data.output_resolution.x + 0.5f);
       const UINT height = UINT(device_data.output_resolution.y + 0.5f);
-      if (color_desc.Width != width || color_desc.Height != height || color_desc.SampleDesc.Count != 1 || color_desc.ArraySize != 1)
+      if (color_desc->Width != width || color_desc->Height != height || color_desc->SampleDesc.Count != 1 || color_desc->ArraySize != 1)
          return false;
-      ComPtr<ID3D11DepthStencilState> depth_state;
-      UINT stencil_ref = 0;
-      native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
-      D3D11_DEPTH_STENCIL_DESC depth_desc = {};
-      depth_desc.DepthEnable = TRUE;
-      if (depth_state.get())
-         depth_state->GetDesc(&depth_desc);
-      if (!depth_desc.DepthEnable)
+      if (!draw_targets.DepthTestEnabled(native_device_context))
          return false;
       targets.dsv->GetResource(depth.put());
       return depth.get() != nullptr;
@@ -367,7 +439,19 @@ namespace BatmanMotionVectors
          const std::shared_lock lock(s_mutex_generic);
          std::vector<uint8_t> original;
          if (FindPipelineBytecode(device_data, state, pipeline, original))
+         {
+            // The original container still has the 4.0 light clamp: lift its program first (see "light_cap_patch.h"). "DXBC::WriteChunks"
+            // rebuilds the container with a fresh checksum.
+            std::vector<DXBC::Chunk> chunks;
+            if (DXBC::ReadChunks(original.data(), original.size(), &chunks))
+            {
+               if (DXBC::Chunk* program = DXBC::FindChunk(&chunks, DXBC::FourCC("SHEX"), DXBC::FourCC("SHDR")); program && BatmanLightCap::Lift(program->data.data(), program->data.size()) != 0)
+               {
+                  original = DXBC::WriteChunks(chunks);
+               }
+            }
             bytecode = MotionVectorPatch::PatchPixelShader(original.data(), original.size(), kLayout, &error);
+         }
       }
       if (!bytecode.empty())
       {
@@ -410,7 +494,7 @@ namespace BatmanMotionVectors
          augmented.reset();
       }
       const std::lock_guard lock(state.mutex);
-      state.input_layouts.try_emplace(key, State::AugmentedLayout{original, augmented});
+      state.input_layouts.try_emplace(key, State::AugmentedLayout{original, augmented, source.InputSlot});
       return augmented;
    }
 
@@ -511,8 +595,8 @@ namespace BatmanMotionVectors
          out[i] = float(reprojection[i]);
    }
 
-   // Fills the sentinel pixels of the target before DLSS (see "Luma_Batman_MVFill.hlsl"): reprojected from the scene depth "depth" (R32G8X24 typeless or
-   // D32F_S8X24, read as R32_FLOAT) when the toggle is on, else zeroed. Recorded on the context's current compute and output state: the caller restores
+   // Fills the sentinel pixels of the target before DLSS (see "Luma_Batman_MVFill.hlsl"): reprojected from the scene depth "depth" (R32G8X24 typeless,
+   // read as R32_FLOAT) when the toggle is on, else zeroed. Recorded on the context's current compute and output state: the caller restores
    // it. False if the fill can't run, then DLSS must not run either (the sentinel would reach it).
    inline bool Fill(ID3D11Device* device, ID3D11DeviceContext* context, State& state, ID3D11Resource* depth, ID3D11ComputeShader* shader, UINT width, UINT height)
    {
@@ -534,11 +618,17 @@ namespace BatmanMotionVectors
          {
             D3D11_TEXTURE2D_DESC desc = {};
             depth_texture->GetDesc(&desc);
-            if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS)
             {
                const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = DXGI_FORMAT_R32_FLOAT, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
                // Fails for a non typeless depth texture: the fill then only zeroes the sentinel pixels
-               device->CreateShaderResourceView(depth, &srv_desc, depth_srv.put());
+               const HRESULT hr = device->CreateShaderResourceView(depth, &srv_desc, depth_srv.put());
+               if (FAILED(hr))
+                  LogOnce(reshade::log::level::warning, std::format("Batman: motion vectors fill depth SRV creation failed (0x{:08X}), zeroing the sentinel pixels instead of reprojecting", static_cast<unsigned int>(hr)));
+            }
+            else
+            {
+               LogOnce(reshade::log::level::warning, std::format("Batman: motion vectors fill depth format {} not accepted (expected R32G8X24 typeless), zeroing the sentinel pixels instead of reprojecting", int(desc.Format)));
             }
          }
       }
@@ -583,18 +673,14 @@ namespace BatmanMotionVectors
    // a scene draw or is refused (the caller draws it normally, nothing has been changed then). The game's targets, shaders, input layout, VB 15 and
    // vertex constant buffers 9-13 are restored after the draw.
    template <typename SkinnedMap>
-   bool TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, State& state,
+   bool TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, DrawTargets& draw_targets, State& state,
       const SkinnedMap& skinned_previous, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, std::function<void()>* original_draw_dispatch_func)
    {
-      if (!g_enable || !original_draw_dispatch_func || !ConstantCapture::g_last_recorded)
-         return false;
-      ComPtr<ID3D11DeviceContext1> context_1;
-      if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context_1.put()))))
+      if (!g_enable || !original_draw_dispatch_func || ConstantCapture::g_bloom_prefilter_seen || device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
 
       // Scene target: RT0 at the output size with depth test on (a null depth state is the default one: depth on)
-      NativeTargets targets;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+      const NativeTargets& targets = draw_targets.Targets(native_device_context);
       if (!targets.rtvs[0] || !targets.dsv)
          return false;
       for (UINT slot = kLayout.target_slot; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
@@ -602,28 +688,17 @@ namespace BatmanMotionVectors
          if (targets.rtvs[slot])
             return false;
       }
-      ComPtr<ID3D11DepthStencilState> depth_state;
-      UINT stencil_ref = 0;
-      native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
-      D3D11_DEPTH_STENCIL_DESC depth_desc = {};
-      depth_desc.DepthEnable = TRUE;
-      if (depth_state.get())
-         depth_state->GetDesc(&depth_desc);
-      if (!depth_desc.DepthEnable)
+      if (!draw_targets.DepthTestEnabled(native_device_context))
          return false;
 
-      ComPtr<ID3D11Resource> color_resource;
-      targets.rtvs[0]->GetResource(color_resource.put());
-      ComPtr<ID3D11Texture2D> color;
-      if (!color_resource.get() || FAILED(color_resource->QueryInterface(IID_PPV_ARGS(color.put()))))
+      const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
+      if (!color_desc)
          return false;
-      D3D11_TEXTURE2D_DESC color_desc = {};
-      color->GetDesc(&color_desc);
       const UINT width = UINT(device_data.output_resolution.x + 0.5f);
       const UINT height = UINT(device_data.output_resolution.y + 0.5f);
-      if (color_desc.Width != width || color_desc.Height != height)
+      if (color_desc->Width != width || color_desc->Height != height)
          return false;
-      if (color_desc.SampleDesc.Count != 1 || color_desc.ArraySize != 1)
+      if (color_desc->SampleDesc.Count != 1 || color_desc->ArraySize != 1)
       {
          g_refused_target_frame++;
          return false;
@@ -688,53 +763,84 @@ namespace BatmanMotionVectors
       native_device_context->IAGetInputLayout(input_layout.put());
       ComPtr<ID3D11InputLayout> draw_layout = input_layout;
       const bool redirected = vertex.redirect.redirected;
-      D3D11_INPUT_ELEMENT_DESC source_element = {};
-      // The layout's elements (their semantic names owned by "elements", which outlives the descs built from them)
-      std::vector<InputElement> elements;
-      std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
+      UINT source_slot = 0; // the redirected element's InputSlot
       if (redirected)
       {
-         {
-            const std::lock_guard lock(state.capture.mutex);
-            if (!input_layout.get())
-            {
-               g_refused_shader_frame++;
-               return false;
-            }
-            const auto elements_it = state.capture.input_layout_elements.find(input_layout.get());
-            if (elements_it == state.capture.input_layout_elements.end())
-            {
-               g_refused_shader_frame++;
-               return false;
-            }
-            elements = elements_it->second;
-         }
-         for (const InputElement& element : elements)
-         {
-            D3D11_INPUT_ELEMENT_DESC desc = element.desc;
-            desc.SemanticName = element.semantic.c_str();
-            descs.push_back(desc);
-         }
-         bool found = false;
-         for (const D3D11_INPUT_ELEMENT_DESC& element : descs)
-         {
-            if (element.SemanticIndex == vertex.redirect.source_index && SemanticEquals(element.SemanticName, vertex.redirect.source_semantic))
-            {
-               source_element = element;
-               found = true;
-               break;
-            }
-         }
-         if (!found)
+         if (!input_layout.get())
          {
             g_refused_shader_frame++;
             return false;
          }
-         draw_layout = GetAugmentedInputLayout(native_device, state, input_layout, vertex_hash, descs, source_element, vertex);
-         if (!draw_layout.get())
+         // The augmented layout cache (by the game's layout and the vertex shader) is looked up first: a hit skips the element copy, the search and the creation
+         bool cached = false;
+         bool refused = false;
          {
-            g_refused_shader_frame++;
-            return false;
+            const std::lock_guard lock(state.mutex);
+            if (const auto it = state.input_layouts.find(std::make_pair(input_layout.get(), vertex_hash)); it != state.input_layouts.end())
+            {
+               cached = true;
+               refused = !it->second.augmented.get(); // also when the source element isn't in the layout
+               draw_layout = it->second.augmented;
+               source_slot = it->second.source_input_slot;
+            }
+         }
+         if (cached)
+         {
+            if (refused)
+            {
+               g_refused_shader_frame++;
+               return false;
+            }
+         }
+         else
+         {
+            // The layout's elements (their semantic names owned by "elements", which outlives the descs built from them)
+            std::vector<InputElement> elements;
+            {
+               const std::lock_guard lock(state.capture.mutex);
+               const auto elements_it = state.capture.input_layout_elements.find(input_layout.get());
+               if (elements_it == state.capture.input_layout_elements.end())
+               {
+                  g_refused_shader_frame++;
+                  return false;
+               }
+               elements = elements_it->second;
+            }
+            std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
+            for (const InputElement& element : elements)
+            {
+               D3D11_INPUT_ELEMENT_DESC desc = element.desc;
+               desc.SemanticName = element.semantic.c_str();
+               descs.push_back(desc);
+            }
+            D3D11_INPUT_ELEMENT_DESC source_element = {};
+            bool found = false;
+            for (const D3D11_INPUT_ELEMENT_DESC& element : descs)
+            {
+               if (element.SemanticIndex == vertex.redirect.source_index && SemanticEquals(element.SemanticName, vertex.redirect.source_semantic))
+               {
+                  source_element = element;
+                  found = true;
+                  break;
+               }
+            }
+            if (!found)
+            {
+               // Cached as refused: the next draws with this layout and vertex shader are refused without this search
+               {
+                  const std::lock_guard lock(state.mutex);
+                  state.input_layouts.try_emplace(std::make_pair(input_layout.get(), vertex_hash), State::AugmentedLayout{input_layout, {}, 0});
+               }
+               g_refused_shader_frame++;
+               return false;
+            }
+            source_slot = source_element.InputSlot;
+            draw_layout = GetAugmentedInputLayout(native_device, state, input_layout, vertex_hash, descs, source_element, vertex);
+            if (!draw_layout.get())
+            {
+               g_refused_shader_frame++;
+               return false;
+            }
          }
       }
 
@@ -745,7 +851,7 @@ namespace BatmanMotionVectors
       UINT source_offset = 0;
       if (redirected)
       {
-         native_device_context->IAGetVertexBuffers(source_element.InputSlot, 1, source_vb.put(), &source_stride, &source_offset);
+         native_device_context->IAGetVertexBuffers(source_slot, 1, source_vb.put(), &source_stride, &source_offset);
          if (!source_vb.get())
          {
             g_refused_shader_frame++;
@@ -755,6 +861,16 @@ namespace BatmanMotionVectors
          const auto skinned_it = skinned_previous.find(source_vb.get());
          if (skinned_it != skinned_previous.end() && skinned_it->second.previous_valid && skinned_it->second.previous.get())
             redirect_vb = skinned_it->second.previous;
+      }
+
+      // The scene draw is recorded (its rows, and the previous frame's rows of the same draw): after the last refusal above
+      ComPtr<ID3D11DeviceContext1> context_1;
+      if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context_1.put()))))
+         return false;
+      thread_local ConstantCapture::PreviousConstants previous;
+      {
+         const BatmanPerf::Scope perf(BatmanPerf::Capture);
+         ConstantCapture::RecordDraw(context_1.get(), vertex_hash, previous);
       }
 
       // Everything the draw changes is saved first: the output merger's targets (in "targets"), the shaders, the input layout, VB 15 and vertex constant buffers 9-13
@@ -772,21 +888,20 @@ namespace BatmanMotionVectors
       BoundConstantBuffers<kVertexSlots> current_cbs;
       context_1->VSGetConstantBuffers1(0, kVertexSlots, current_cbs.buffers, current_cbs.first, current_cbs.num);
 
-      // b10-b13: the previous frame's constants of the same draw if it had rows for the slot, else the game's current ones
-      ConstantCapture::Record previous_record;
-      const bool has_previous = ConstantCapture::GetPreviousRecordOfLastDraw(&previous_record);
+      // b10-b13: the previous frame's constants of the same draw where they differ from the current ones, else the game's current buffers
       for (const auto& [current_slot, previous_slot] : kLayout.previous_slots)
       {
          const UINT slot = current_slot;
+         const ConstantCapture::PreviousConstants::Slot& previous_constants = previous.slots[slot];
          ID3D11Buffer* buffer = nullptr;
-         if (has_previous && !previous_record.slots[slot].rows.empty())
+         if (previous_constants.has_previous && !previous_constants.same_as_current)
          {
             buffer = GetPreviousBuffer(native_device, state, slot);
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             if (buffer && SUCCEEDED(native_device_context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
             {
-               const size_t bytes = (std::min)(previous_record.slots[slot].rows.size(), size_t(kMaxConstantBytes));
-               std::memcpy(mapped.pData, previous_record.slots[slot].rows.data(), bytes);
+               const size_t bytes = (std::min)(size_t(previous_constants.size), size_t(kMaxConstantBytes));
+               std::memcpy(mapped.pData, previous.bytes.data() + previous_constants.offset, bytes);
                native_device_context->Unmap(buffer, 0);
             }
             native_device_context->VSSetConstantBuffers(previous_slot, 1, &buffer);
