@@ -1,0 +1,744 @@
+#pragma once
+
+// Motion vectors, stage b2: the scene draws (recorded by "constant_capture.h", before the bloom prefilter) are drawn again with patched shaders,
+// which write the motion vectors of every pixel to an extra target (RT slot 4). Everything else draws normally. No upscaler reads it yet.
+// Development builds only (see "main.cpp").
+
+#if DEVELOPMENT
+
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "constant_capture.h"
+#include "motion_vector_patch.h"
+
+namespace BatmanMotionVectors
+{
+   // The layout of the patches (see "motion_vector_patch.h"): the previous frame's constants at b10-b13, the zero jitter at b9, the motion vector target at RT slot 4
+   inline const MotionVectorPatch::Layout kLayout = MotionVectorPatch::Batman::MakeLayout();
+   // The vertex input slot of the previous position (the added input element reads it)
+   constexpr UINT kPreviousPositionInputSlot = 15;
+   // A constant buffer's size limit (4096 constants of 16 bytes)
+   constexpr UINT kMaxConstantBytes = 4096 * 16;
+   constexpr UINT kVertexSlots = ConstantCapture::kVertexSlots;
+
+   // The value the target is cleared to at the frame's first scene draw: pixels no draw wrote keep it, and the fill (see "Fill()") replaces it before DLSS
+   constexpr float kSentinel = 65504.f;
+   // The fill's native compute shader (see "Luma_Batman_MVFill.hlsl" and "main.cpp")
+   constexpr uint32_t kFillShaderName = CompileTimeStringHash("Batman Motion Vector Fill CS");
+
+   // Dev toggle and counters (MCP): the "mv.*" counters are the last finished frame's values
+   inline bool g_enable = true;
+   inline bool g_fill_enable = true; // "mv.fill": off, the sentinel pixels are only zeroed
+   inline uint32_t g_fill_dispatches_frame = 0, g_fill_dispatches_last_frame = 0;
+   inline uint32_t g_drawn_frame = 0, g_drawn_last_frame = 0;
+   inline uint32_t g_refused_target_frame = 0, g_refused_target_last_frame = 0; // a scene size target that isn't single sampled
+   inline uint32_t g_refused_blend_frame = 0, g_refused_blend_last_frame = 0;
+   inline uint32_t g_refused_shader_frame = 0, g_refused_shader_last_frame = 0;
+   inline uint32_t g_skinned_prev_bound_frame = 0, g_skinned_prev_bound_last_frame = 0;
+
+   struct PatchedVertexShader
+   {
+      ComPtr<ID3D11VertexShader> shader; // null if refused
+      std::vector<uint8_t> bytecode;     // the patched container (the input layouts are created against it)
+      MotionVectorPatch::PreviousInputRedirect redirect;
+   };
+   struct PatchedPixelShader
+   {
+      ComPtr<ID3D11PixelShader> shader; // null if refused
+   };
+
+   // Everything the motion vector draws keep (in the game device data), guarded by "mutex" for the caches
+   struct State
+   {
+      std::mutex mutex;
+      // The motion vector target: R16G16_FLOAT at the output size, cleared at the first scene draw of each frame
+      ComPtr<ID3D11Texture2D> texture;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11UnorderedAccessView> uav; // null if the format has no typed loads (then the fill can't run)
+      bool cleared = false;
+      // b9: zeros (the jitter), and the dynamic copies of the previous frame's constants at b10-b13 (per vertex slot)
+      ComPtr<ID3D11Buffer> jitter;
+      ComPtr<ID3D11Buffer> previous[kVertexSlots];
+      // The fill's constants (see "Fill()"), a default buffer updated per fill
+      ComPtr<ID3D11Buffer> fill_constants;
+      // Patched shaders by the original hash (null if refused)
+      std::unordered_map<uint32_t, PatchedVertexShader> vertex_shaders;
+      std::unordered_map<uint32_t, PatchedPixelShader> pixel_shaders;
+      // Augmented input layouts by (original layout, patched vertex shader hash). The original is held so its address isn't reused.
+      struct AugmentedLayout
+      {
+         ComPtr<ID3D11InputLayout> original;
+         ComPtr<ID3D11InputLayout> augmented; // null if it couldn't be created
+      };
+      std::map<std::pair<ID3D11InputLayout*, uint32_t>, AugmentedLayout> input_layouts;
+   };
+
+   // Once per present: the counters of the finished frame, and the target is cleared again next frame
+   inline void OnPresent(State& state)
+   {
+      {
+         const std::lock_guard lock(state.mutex);
+         state.cleared = false;
+      }
+      g_drawn_last_frame = g_drawn_frame;
+      g_drawn_frame = 0;
+      g_refused_target_last_frame = g_refused_target_frame;
+      g_refused_target_frame = 0;
+      g_refused_blend_last_frame = g_refused_blend_frame;
+      g_refused_blend_frame = 0;
+      g_refused_shader_last_frame = g_refused_shader_frame;
+      g_refused_shader_frame = 0;
+      g_skinned_prev_bound_last_frame = g_skinned_prev_bound_frame;
+      g_skinned_prev_bound_frame = 0;
+      g_fill_dispatches_last_frame = g_fill_dispatches_frame;
+      g_fill_dispatches_frame = 0;
+   }
+
+   // Native references of the output merger's targets (the getter AddRefs them)
+   struct NativeTargets
+   {
+      ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      ID3D11DepthStencilView* dsv = nullptr;
+
+      ~NativeTargets()
+      {
+         for (ID3D11RenderTargetView* rtv : rtvs)
+         {
+            if (rtv)
+               rtv->Release();
+         }
+         if (dsv)
+            dsv->Release();
+      }
+   };
+
+   // Native references of the vertex shader constant buffers of a range of slots (the getter AddRefs them)
+   template <UINT Count>
+   struct BoundConstantBuffers
+   {
+      ID3D11Buffer* buffers[Count] = {};
+      UINT first[Count] = {};
+      UINT num[Count] = {};
+
+      ~BoundConstantBuffers()
+      {
+         for (ID3D11Buffer* buffer : buffers)
+         {
+            if (buffer)
+               buffer->Release();
+         }
+      }
+   };
+
+   // The target's size is the output's. Recreated on a size change, cleared (once per frame) by the caller.
+   // Whether the draw being recorded is a scene draw: RT0 at the output size and single sampled, no motion vector target, a depth stencil view with the depth test on.
+   // Its depth resource is returned in "depth". Same target test as "TryDraw()" (without its other refusals, e.g. blending, which only the motion vector draw has).
+   inline bool IsSceneDraw(ID3D11DeviceContext* native_device_context, DeviceData& device_data, ComPtr<ID3D11Resource>& depth)
+   {
+      depth.reset();
+      NativeTargets targets;
+      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+      if (!targets.rtvs[0] || !targets.dsv || targets.rtvs[kLayout.target_slot])
+         return false;
+      ComPtr<ID3D11Resource> color_resource;
+      targets.rtvs[0]->GetResource(color_resource.put());
+      ComPtr<ID3D11Texture2D> color;
+      if (!color_resource.get() || FAILED(color_resource->QueryInterface(IID_PPV_ARGS(color.put()))))
+         return false;
+      D3D11_TEXTURE2D_DESC color_desc = {};
+      color->GetDesc(&color_desc);
+      const UINT width = UINT(device_data.output_resolution.x + 0.5f);
+      const UINT height = UINT(device_data.output_resolution.y + 0.5f);
+      if (color_desc.Width != width || color_desc.Height != height || color_desc.SampleDesc.Count != 1 || color_desc.ArraySize != 1)
+         return false;
+      ComPtr<ID3D11DepthStencilState> depth_state;
+      UINT stencil_ref = 0;
+      native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
+      D3D11_DEPTH_STENCIL_DESC depth_desc = {};
+      depth_desc.DepthEnable = TRUE;
+      if (depth_state.get())
+         depth_state->GetDesc(&depth_desc);
+      if (!depth_desc.DepthEnable)
+         return false;
+      targets.dsv->GetResource(depth.put());
+      return depth.get() != nullptr;
+   }
+
+   inline bool EnsureTarget(ID3D11Device* device, State& state, UINT width, UINT height)
+   {
+      if (state.texture.get())
+      {
+         D3D11_TEXTURE2D_DESC desc = {};
+         state.texture->GetDesc(&desc);
+         if (desc.Width == width && desc.Height == height)
+            return state.rtv.get() != nullptr && state.srv.get() != nullptr;
+      }
+      state.rtv.reset();
+      state.srv.reset();
+      state.uav.reset();
+      state.texture.reset();
+      // The fill reads and writes the target through a UAV (typed loads, as the BL2 fill does): only with the format's support
+      D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support = {DXGI_FORMAT_R16G16_FLOAT};
+      const bool typed_uav_load = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &support, sizeof(support))) && (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
+      const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R16G16_FLOAT, width, height, 1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (typed_uav_load ? D3D11_BIND_UNORDERED_ACCESS : 0u));
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, state.texture.put())) || FAILED(device->CreateRenderTargetView(state.texture.get(), nullptr, state.rtv.put())) || FAILED(device->CreateShaderResourceView(state.texture.get(), nullptr, state.srv.put())))
+      {
+         state.texture.reset();
+         state.rtv.reset();
+         state.srv.reset();
+         return false;
+      }
+      if (typed_uav_load)
+         device->CreateUnorderedAccessView(state.texture.get(), nullptr, state.uav.put()); // null on failure, the fill is then refused
+      state.cleared = false;
+      return true;
+   }
+
+   // b9: zeros, until the jitter is applied
+   inline ID3D11Buffer* GetJitterBuffer(ID3D11Device* device, State& state)
+   {
+      if (!state.jitter.get())
+      {
+         D3D11_BUFFER_DESC desc = {};
+         desc.ByteWidth = 16;
+         desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         const float zero[4] = {};
+         D3D11_SUBRESOURCE_DATA data = {};
+         data.pSysMem = zero;
+         if (FAILED(device->CreateBuffer(&desc, &data, state.jitter.put())))
+            return nullptr;
+      }
+      return state.jitter.get();
+   }
+
+   // The dynamic copy of the previous frame's constants of one vertex slot (b10 + slot)
+   inline ID3D11Buffer* GetPreviousBuffer(ID3D11Device* device, State& state, UINT slot)
+   {
+      if (!state.previous[slot].get())
+      {
+         D3D11_BUFFER_DESC desc = {};
+         desc.ByteWidth = kMaxConstantBytes;
+         desc.Usage = D3D11_USAGE_DYNAMIC;
+         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+         if (FAILED(device->CreateBuffer(&desc, nullptr, state.previous[slot].put())))
+            return nullptr;
+      }
+      return state.previous[slot].get();
+   }
+
+   // The original shader's bytecode, from the pipeline cache (the caller holds "s_mutex_generic")
+   inline bool FindPipelineBytecode(DeviceData& device_data, reshade::api::pipeline pipeline, const uint8_t*& code, size_t& size)
+   {
+      const auto it = device_data.pipeline_cache_by_pipeline_handle.find(pipeline.handle);
+      if (it == device_data.pipeline_cache_by_pipeline_handle.end() || !it->second->subobjects_cache)
+         return false;
+      const auto* desc = static_cast<const reshade::api::shader_desc*>(it->second->subobjects_cache[0].data);
+      code = static_cast<const uint8_t*>(desc->code);
+      size = desc->code_size;
+      return code != nullptr && size != 0;
+   }
+
+   // The patched vertex shader of a hash (lazily, once), refused ones are kept as null
+   inline const PatchedVertexShader& GetVertexShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
+   {
+      {
+         const std::lock_guard lock(state.mutex);
+         if (const auto it = state.vertex_shaders.find(hash); it != state.vertex_shaders.end())
+            return it->second;
+      }
+      PatchedVertexShader patched;
+      std::string error = "no bytecode";
+      {
+         const std::shared_lock lock(s_mutex_generic);
+         const uint8_t* code = nullptr;
+         size_t size = 0;
+         if (FindPipelineBytecode(device_data, pipeline, code, size))
+            patched.bytecode = MotionVectorPatch::PatchVertexShader(code, size, kLayout, &error, &patched.redirect);
+      }
+      if (!patched.bytecode.empty())
+      {
+         if (FAILED(device->CreateVertexShader(patched.bytecode.data(), patched.bytecode.size(), nullptr, patched.shader.put())))
+         {
+            error = "create";
+            patched.shader.reset();
+            patched.bytecode.clear();
+         }
+      }
+      reshade::log::message(patched.shader.get() ? reshade::log::level::info : reshade::log::level::warning, std::format("[Batman MV] VS 0x{:08X} {}", hash, patched.shader.get() ? std::string("patched") : error).c_str());
+      const std::lock_guard lock(state.mutex);
+      return state.vertex_shaders.try_emplace(hash, std::move(patched)).first->second;
+   }
+
+   // The patched pixel shader of a hash (lazily, once), refused ones are kept as null
+   inline const PatchedPixelShader& GetPixelShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
+   {
+      {
+         const std::lock_guard lock(state.mutex);
+         if (const auto it = state.pixel_shaders.find(hash); it != state.pixel_shaders.end())
+            return it->second;
+      }
+      PatchedPixelShader patched;
+      std::string error = "no bytecode";
+      std::vector<uint8_t> bytecode;
+      {
+         const std::shared_lock lock(s_mutex_generic);
+         const uint8_t* code = nullptr;
+         size_t size = 0;
+         if (FindPipelineBytecode(device_data, pipeline, code, size))
+            bytecode = MotionVectorPatch::PatchPixelShader(code, size, kLayout, &error);
+      }
+      if (!bytecode.empty())
+      {
+         if (FAILED(device->CreatePixelShader(bytecode.data(), bytecode.size(), nullptr, patched.shader.put())))
+         {
+            error = "create";
+            patched.shader.reset();
+         }
+      }
+      reshade::log::message(patched.shader.get() ? reshade::log::level::info : reshade::log::level::warning, std::format("[Batman MV] PS 0x{:08X} {}", hash, patched.shader.get() ? std::string("patched") : error).c_str());
+      const std::lock_guard lock(state.mutex);
+      return state.pixel_shaders.try_emplace(hash, std::move(patched)).first->second;
+   }
+
+   // The game's input layout plus the previous position element (see "PreviousInputRedirect"), cached by the original layout and the vertex shader. Null if it can't be created.
+   inline ComPtr<ID3D11InputLayout> GetAugmentedInputLayout(ID3D11Device* device, State& state, const ComPtr<ID3D11InputLayout>& original, uint32_t vertex_hash, const std::vector<D3D11_INPUT_ELEMENT_DESC>& descs, const D3D11_INPUT_ELEMENT_DESC& source, const PatchedVertexShader& vertex)
+   {
+      const auto key = std::make_pair(original.get(), vertex_hash);
+      {
+         const std::lock_guard lock(state.mutex);
+         if (const auto it = state.input_layouts.find(key); it != state.input_layouts.end())
+            return it->second.augmented;
+      }
+      // Format, offset and class of the redirected element, read from the previous frame's copy of the vertex buffer (slot 15)
+      D3D11_INPUT_ELEMENT_DESC added = source;
+      added.SemanticName = vertex.redirect.added_semantic.data();
+      added.SemanticIndex = vertex.redirect.added_index;
+      added.InputSlot = kPreviousPositionInputSlot;
+      std::vector<D3D11_INPUT_ELEMENT_DESC> augmented_descs = descs;
+      augmented_descs.push_back(added);
+      ComPtr<ID3D11InputLayout> augmented;
+      if (FAILED(device->CreateInputLayout(augmented_descs.data(), UINT(augmented_descs.size()), vertex.bytecode.data(), vertex.bytecode.size(), augmented.put())))
+      {
+         reshade::log::message(reshade::log::level::warning, std::format("[Batman MV] input layout for VS 0x{:08X} refused", vertex_hash).c_str());
+         augmented.reset();
+      }
+      const std::lock_guard lock(state.mutex);
+      state.input_layouts.try_emplace(key, State::AugmentedLayout{original, augmented});
+      return augmented;
+   }
+
+   // The semantic name of an element (case insensitive, as DirectX matches them)
+   inline bool SemanticEquals(const char* name, std::string_view semantic)
+   {
+      if (!name)
+         return false;
+      size_t i = 0;
+      for (; i < semantic.size(); i++)
+      {
+         if (name[i] == '\0' || std::toupper((unsigned char)name[i]) != std::toupper((unsigned char)semantic[i]))
+            return false;
+      }
+      return name[i] == '\0';
+   }
+
+   // Row-major 4x4 inverse in double precision (Gauss-Jordan, partial pivoting). False if singular.
+   inline bool Invert4x4(const double in[16], double out[16])
+   {
+      double a[4][8] = {};
+      for (int i = 0; i < 4; i++)
+      {
+         for (int j = 0; j < 4; j++)
+            a[i][j] = in[i * 4 + j];
+         a[i][4 + i] = 1.0;
+      }
+      for (int col = 0; col < 4; col++)
+      {
+         int pivot = col;
+         for (int row = col + 1; row < 4; row++)
+         {
+            if (std::fabs(a[row][col]) > std::fabs(a[pivot][col]))
+               pivot = row;
+         }
+         if (a[pivot][col] == 0.0)
+            return false;
+         if (pivot != col)
+         {
+            for (int j = 0; j < 8; j++)
+               std::swap(a[pivot][j], a[col][j]);
+         }
+         const double d = a[col][col];
+         for (int j = 0; j < 8; j++)
+            a[col][j] /= d;
+         for (int row = 0; row < 4; row++)
+         {
+            if (row == col)
+               continue;
+            const double f = a[row][col];
+            for (int j = 0; j < 8; j++)
+               a[row][j] -= f * a[col][j];
+         }
+      }
+      for (int i = 0; i < 4; i++)
+      {
+         for (int j = 0; j < 4; j++)
+            out[i * 4 + j] = a[i][4 + j];
+      }
+      return true;
+   }
+
+   // The reprojection of the fill (row vectors, see "Luma_Batman_MVFill.hlsl"): inverse(current VP) * previous VP, in double, so a point's
+   // device depth at the current camera times it gives its clip at the previous one. Convention check: with previous == current the product is
+   // the identity, so the motion vectors are exactly zero. Identity (zero camera motion) without a camera pair or if it can't be inverted.
+   inline void GetReprojection(float out[16])
+   {
+      for (int i = 0; i < 16; i++)
+         out[i] = (i % 5 == 0) ? 1.f : 0.f;
+      float current_f[16] = {}, previous_f[16] = {};
+      if (!ConstantCapture::GetCameraViewProjections(current_f, previous_f))
+         return;
+      double current[16], previous[16], inverse[16];
+      for (int i = 0; i < 16; i++)
+      {
+         current[i] = double(current_f[i]);
+         previous[i] = double(previous_f[i]);
+      }
+      if (!Invert4x4(current, inverse))
+         return;
+      double reprojection[16];
+      for (int i = 0; i < 4; i++)
+      {
+         for (int j = 0; j < 4; j++)
+         {
+            double sum = 0.0;
+            for (int k = 0; k < 4; k++)
+               sum += inverse[i * 4 + k] * previous[k * 4 + j];
+            reprojection[i * 4 + j] = sum;
+         }
+      }
+      for (int i = 0; i < 16; i++)
+      {
+         if (!std::isfinite(reprojection[i]))
+            return; // identity
+      }
+      for (int i = 0; i < 16; i++)
+         out[i] = float(reprojection[i]);
+   }
+
+   // Fills the sentinel pixels of the target before DLSS (see "Luma_Batman_MVFill.hlsl"): reprojected from the scene depth "depth" (R32G8X24 typeless or
+   // D32F_S8X24, read as R32_FLOAT) when the toggle is on, else zeroed. Recorded on the context's current compute and output state: the caller restores
+   // it. False if the fill can't run, then DLSS must not run either (the sentinel would reach it).
+   inline bool Fill(ID3D11Device* device, ID3D11DeviceContext* context, State& state, ID3D11Resource* depth, ID3D11ComputeShader* shader, UINT width, UINT height)
+   {
+      if (!shader || !state.texture.get() || !state.uav.get())
+         return false;
+      struct FillConstants
+      {
+         float reprojection[16];
+         UINT reproject;
+         UINT padding[3];
+      };
+      static_assert(sizeof(FillConstants) == 80, "The constant buffer is 5 float4");
+      ComPtr<ID3D11ShaderResourceView> depth_srv;
+      if (g_fill_enable && depth)
+      {
+         ComPtr<ID3D11Texture2D> depth_texture;
+         if (SUCCEEDED(depth->QueryInterface(IID_PPV_ARGS(depth_texture.put()))))
+         {
+            D3D11_TEXTURE2D_DESC desc = {};
+            depth_texture->GetDesc(&desc);
+            if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            {
+               const D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {.Format = DXGI_FORMAT_R32_FLOAT, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1}};
+               // Fails for a non typeless depth texture: the fill then only zeroes the sentinel pixels
+               device->CreateShaderResourceView(depth, &srv_desc, depth_srv.put());
+            }
+         }
+      }
+      const bool reproject = depth_srv.get() != nullptr;
+      FillConstants constants = {};
+      if (reproject)
+         GetReprojection(constants.reprojection);
+      else
+      {
+         for (int i = 0; i < 16; i++)
+            constants.reprojection[i] = (i % 5 == 0) ? 1.f : 0.f;
+      }
+      constants.reproject = reproject ? 1u : 0u;
+
+      if (!state.fill_constants.get())
+      {
+         const CD3D11_BUFFER_DESC desc(sizeof(FillConstants), D3D11_BIND_CONSTANT_BUFFER);
+         if (FAILED(device->CreateBuffer(&desc, nullptr, state.fill_constants.put())))
+            return false;
+      }
+      context->UpdateSubresource(state.fill_constants.get(), 0, nullptr, &constants, 0, 0);
+
+      // The target is written through its UAV: unbind the output merger (the scene and the motion vectors may be bound as targets)
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      ID3D11Buffer* const buffer = state.fill_constants.get();
+      ID3D11ShaderResourceView* const srv = depth_srv.get();
+      ID3D11UnorderedAccessView* const uav = state.uav.get();
+      context->CSSetConstantBuffers(0, 1, &buffer);
+      context->CSSetShaderResources(0, 1, &srv);
+      context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+      context->CSSetShader(shader, nullptr, 0);
+      context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+      ID3D11UnorderedAccessView* const null_uav = nullptr;
+      ID3D11ShaderResourceView* const null_srv = nullptr;
+      context->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
+      context->CSSetShaderResources(0, 1, &null_srv);
+      g_fill_dispatches_frame++;
+      return true;
+   }
+
+   // Draws the scene draw "draw" (just recorded by ConstantCapture) with the motion vector shaders, its target at RT slot 4. Returns false if it isn't
+   // a scene draw or is refused (the caller draws it normally, nothing has been changed then). The game's targets, shaders, input layout, VB 15 and
+   // vertex constant buffers 9-13 are restored after the draw.
+   template <typename SkinnedMap>
+   bool TryDraw(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, State& state,
+      const SkinnedMap& skinned_previous, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, std::function<void()>* original_draw_dispatch_func)
+   {
+      if (!g_enable || !original_draw_dispatch_func || !ConstantCapture::g_last_recorded)
+         return false;
+      ComPtr<ID3D11DeviceContext1> context_1;
+      if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context_1.put()))))
+         return false;
+
+      // Scene target: RT0 at the output size with depth test on (a null depth state is the default one: depth on)
+      NativeTargets targets;
+      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, &targets.dsv);
+      if (!targets.rtvs[0] || !targets.dsv)
+         return false;
+      for (UINT slot = kLayout.target_slot; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
+      {
+         if (targets.rtvs[slot])
+            return false;
+      }
+      ComPtr<ID3D11DepthStencilState> depth_state;
+      UINT stencil_ref = 0;
+      native_device_context->OMGetDepthStencilState(depth_state.put(), &stencil_ref);
+      D3D11_DEPTH_STENCIL_DESC depth_desc = {};
+      depth_desc.DepthEnable = TRUE;
+      if (depth_state.get())
+         depth_state->GetDesc(&depth_desc);
+      if (!depth_desc.DepthEnable)
+         return false;
+
+      ComPtr<ID3D11Resource> color_resource;
+      targets.rtvs[0]->GetResource(color_resource.put());
+      ComPtr<ID3D11Texture2D> color;
+      if (!color_resource.get() || FAILED(color_resource->QueryInterface(IID_PPV_ARGS(color.put()))))
+         return false;
+      D3D11_TEXTURE2D_DESC color_desc = {};
+      color->GetDesc(&color_desc);
+      const UINT width = UINT(device_data.output_resolution.x + 0.5f);
+      const UINT height = UINT(device_data.output_resolution.y + 0.5f);
+      if (color_desc.Width != width || color_desc.Height != height)
+         return false;
+      if (color_desc.SampleDesc.Count != 1 || color_desc.ArraySize != 1)
+      {
+         g_refused_target_frame++;
+         return false;
+      }
+
+      // The target is cleared at the first scene draw of the frame
+      {
+         const std::lock_guard lock(state.mutex);
+         if (!EnsureTarget(native_device, state, width, height))
+            return false;
+         if (!state.cleared)
+         {
+            state.cleared = true;
+            const FLOAT sentinel[4] = {kSentinel, kSentinel, 0.f, 0.f};
+            native_device_context->ClearRenderTargetView(state.rtv.get(), sentinel);
+         }
+      }
+
+      // Opaque scene draws only
+      ComPtr<ID3D11BlendState> blend_state;
+      FLOAT blend_factor[4] = {};
+      UINT sample_mask = 0;
+      native_device_context->OMGetBlendState(blend_state.put(), blend_factor, &sample_mask);
+      if (blend_state.get())
+      {
+         D3D11_BLEND_DESC blend_desc = {};
+         blend_state->GetDesc(&blend_desc);
+         if (blend_desc.RenderTarget[0].BlendEnable)
+         {
+            g_refused_blend_frame++;
+            return false;
+         }
+      }
+
+      // Shaders
+      const uint32_t vertex_hash = original_shader_hashes.vertex_shaders[0];
+      const uint32_t pixel_hash = original_shader_hashes.pixel_shaders[0];
+      const PatchedVertexShader& vertex = GetVertexShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_vertex_shader, vertex_hash);
+      const PatchedPixelShader& pixel = GetPixelShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_pixel_shader, pixel_hash);
+      if (!vertex.shader.get() || !pixel.shader.get())
+      {
+         g_refused_shader_frame++;
+         return false;
+      }
+      ID3D11Buffer* const jitter = GetJitterBuffer(native_device, state);
+      if (!jitter)
+      {
+         g_refused_shader_frame++;
+         return false;
+      }
+
+      // Input layout: the game's, plus the previous position element when the vertex shader redirects one
+      ComPtr<ID3D11InputLayout> input_layout;
+      native_device_context->IAGetInputLayout(input_layout.put());
+      ComPtr<ID3D11InputLayout> draw_layout = input_layout;
+      const bool redirected = vertex.redirect.redirected;
+      D3D11_INPUT_ELEMENT_DESC source_element = {};
+      if (redirected)
+      {
+         std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
+         {
+            const std::shared_lock lock(device_data.mutex);
+            if (!input_layout.get())
+            {
+               g_refused_shader_frame++;
+               return false;
+            }
+            const auto descs_it = device_data.input_layouts_descs.find(input_layout.get());
+            if (descs_it == device_data.input_layouts_descs.end())
+            {
+               g_refused_shader_frame++;
+               return false;
+            }
+            descs = descs_it->second;
+         }
+         bool found = false;
+         for (const D3D11_INPUT_ELEMENT_DESC& element : descs)
+         {
+            if (element.SemanticIndex == vertex.redirect.source_index && SemanticEquals(element.SemanticName, vertex.redirect.source_semantic))
+            {
+               source_element = element;
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+         {
+            g_refused_shader_frame++;
+            return false;
+         }
+         draw_layout = GetAugmentedInputLayout(native_device, state, input_layout, vertex_hash, descs, source_element, vertex);
+         if (!draw_layout.get())
+         {
+            g_refused_shader_frame++;
+            return false;
+         }
+      }
+
+      // The redirected element's vertex buffer: its previous copy if the buffer is skinned (and valid), else the same buffer
+      ComPtr<ID3D11Buffer> source_vb;
+      ComPtr<ID3D11Buffer> redirect_vb;
+      UINT source_stride = 0;
+      UINT source_offset = 0;
+      if (redirected)
+      {
+         native_device_context->IAGetVertexBuffers(source_element.InputSlot, 1, source_vb.put(), &source_stride, &source_offset);
+         if (!source_vb.get())
+         {
+            g_refused_shader_frame++;
+            return false;
+         }
+         redirect_vb = source_vb;
+         const auto skinned_it = skinned_previous.find(source_vb.get());
+         if (skinned_it != skinned_previous.end() && skinned_it->second.previous_valid && skinned_it->second.previous.get())
+            redirect_vb = skinned_it->second.previous;
+      }
+
+      // Everything the draw changes is saved first: the output merger's targets (in "targets"), the shaders, the input layout, VB 15 and vertex constant buffers 9-13
+      ComPtr<ID3D11VertexShader> saved_vertex_shader;
+      ComPtr<ID3D11PixelShader> saved_pixel_shader;
+      native_device_context->VSGetShader(saved_vertex_shader.put(), nullptr, nullptr);
+      native_device_context->PSGetShader(saved_pixel_shader.put(), nullptr, nullptr);
+      ComPtr<ID3D11Buffer> saved_vb;
+      UINT saved_vb_stride = 0;
+      UINT saved_vb_offset = 0;
+      native_device_context->IAGetVertexBuffers(kPreviousPositionInputSlot, 1, saved_vb.put(), &saved_vb_stride, &saved_vb_offset);
+      BoundConstantBuffers<5> saved_cbs; // slots 9-13
+      context_1->VSGetConstantBuffers1(kLayout.jitter_slot, 5, saved_cbs.buffers, saved_cbs.first, saved_cbs.num);
+      // The game's current vertex constant buffers 0-3: the fallback of the previous copies
+      BoundConstantBuffers<kVertexSlots> current_cbs;
+      context_1->VSGetConstantBuffers1(0, kVertexSlots, current_cbs.buffers, current_cbs.first, current_cbs.num);
+
+      // b10-b13: the previous frame's constants of the same draw if it had rows for the slot, else the game's current ones
+      ConstantCapture::Record previous_record;
+      const bool has_previous = ConstantCapture::GetPreviousRecordOfLastDraw(&previous_record);
+      for (const auto& [current_slot, previous_slot] : kLayout.previous_slots)
+      {
+         const UINT slot = current_slot;
+         ID3D11Buffer* buffer = nullptr;
+         if (has_previous && !previous_record.slots[slot].rows.empty())
+         {
+            buffer = GetPreviousBuffer(native_device, state, slot);
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (buffer && SUCCEEDED(native_device_context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            {
+               const size_t bytes = (std::min)(previous_record.slots[slot].rows.size(), size_t(kMaxConstantBytes));
+               std::memcpy(mapped.pData, previous_record.slots[slot].rows.data(), bytes);
+               native_device_context->Unmap(buffer, 0);
+            }
+            native_device_context->VSSetConstantBuffers(previous_slot, 1, &buffer);
+         }
+         else
+         {
+            buffer = current_cbs.buffers[slot];
+            context_1->VSSetConstantBuffers1(previous_slot, 1, &buffer, &current_cbs.first[slot], &current_cbs.num[slot]);
+         }
+      }
+      native_device_context->VSSetConstantBuffers(kLayout.jitter_slot, 1, &jitter);
+
+      // The motion vector target at RT slot 4, the game's targets before it (its slots 2-3 may be null) and its depth view
+      ID3D11RenderTargetView* draw_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      for (UINT slot = 0; slot < kLayout.target_slot; slot++)
+         draw_rtvs[slot] = targets.rtvs[slot];
+      draw_rtvs[kLayout.target_slot] = state.rtv.get();
+      native_device_context->OMSetRenderTargets(kLayout.target_slot + 1, draw_rtvs, targets.dsv);
+
+      native_device_context->VSSetShader(vertex.shader.get(), nullptr, 0);
+      native_device_context->PSSetShader(pixel.shader.get(), nullptr, 0);
+      native_device_context->IASetInputLayout(draw_layout.get());
+      if (redirected)
+      {
+         ID3D11Buffer* const previous_vb = redirect_vb.get();
+         native_device_context->IASetVertexBuffers(kPreviousPositionInputSlot, 1, &previous_vb, &source_stride, &source_offset);
+         if (redirect_vb.get() != source_vb.get())
+            g_skinned_prev_bound_frame++;
+      }
+
+      (*original_draw_dispatch_func)();
+      g_drawn_frame++;
+
+      // Restored: the targets, the shaders, the input layout, VB 15 and the constant buffers 9-13
+      native_device_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets.rtvs, targets.dsv);
+      native_device_context->VSSetShader(saved_vertex_shader.get(), nullptr, 0);
+      native_device_context->PSSetShader(saved_pixel_shader.get(), nullptr, 0);
+      native_device_context->IASetInputLayout(input_layout.get());
+      ID3D11Buffer* const restored_vb = saved_vb.get();
+      native_device_context->IASetVertexBuffers(kPreviousPositionInputSlot, 1, &restored_vb, &saved_vb_stride, &saved_vb_offset);
+      context_1->VSSetConstantBuffers1(kLayout.jitter_slot, 5, saved_cbs.buffers, saved_cbs.first, saved_cbs.num);
+      return true;
+   }
+} // namespace BatmanMotionVectors
+
+#endif // DEVELOPMENT
