@@ -232,7 +232,9 @@ namespace ConstantCapture
       key = HashCombine(key, index_offset);
 
       // Which constant buffer slots the vertex shader declares (Luma's reflection, read-only): only those count as "no shadow"
+      // Only feeds the "mv.*" counters. Release builds don't keep Core's shader cache (all false there: the counters stay 0).
       bool declared[kVertexSlots] = {};
+#if DEVELOPMENT
       {
          const std::shared_lock lock(s_mutex_shader_objects);
          const auto shader_it = shader_cache.find(vertex_shader);
@@ -242,6 +244,7 @@ namespace ConstantCapture
                declared[i] = shader_it->second->cbs[i];
          }
       }
+#endif
 
       Record record;
       bool slot_no_shadow[kVertexSlots] = {}; // dynamic constant buffers the shader declares, bound without shadow data

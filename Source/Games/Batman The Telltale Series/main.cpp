@@ -82,10 +82,8 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    };
    std::unordered_map<ID3D11Buffer*, SkinnedPrevious> skinned_previous;
 
-#if DEVELOPMENT
    // Motion vectors stage b2: the patched scene draws and their motion vector target (see "motion_vectors.h")
    BatmanMotionVectors::State batman_mv;
-#endif
 };
 
 // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_Batman_DisplayComposition.hlsl").
@@ -149,6 +147,26 @@ bool IsAdapterOutputInHDR(ID3D11Device* native_device)
    return false;
 }
 
+// Motion vectors: the input layouts' elements and the VS/PS bytecode (see "motion_vectors.h"), in all builds (Core keeps neither reliably in release)
+void OnInitPipelineMotionVectors(reshade::api::device* device, reshade::api::pipeline_layout layout, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects, reshade::api::pipeline pipeline)
+{
+   (void)layout;
+   DeviceData* device_data = device->get_private_data<DeviceData>();
+   if (!device_data || !device_data->game)
+      return;
+   auto& batman_mv = static_cast<BatmanTheTelltaleSeriesGameDeviceData*>(device_data->game)->batman_mv;
+   BatmanMotionVectors::OnInitPipelineInputLayout(batman_mv, subobject_count, subobjects, pipeline);
+   BatmanMotionVectors::OnInitPipelineShaderBytecode(batman_mv, subobject_count, subobjects, pipeline);
+}
+
+void OnDestroyPipelineMotionVectors(reshade::api::device* device, reshade::api::pipeline pipeline)
+{
+   DeviceData* device_data = device->get_private_data<DeviceData>();
+   if (!device_data || !device_data->game)
+      return;
+   BatmanMotionVectors::OnDestroyPipelineInputLayout(static_cast<BatmanTheTelltaleSeriesGameDeviceData*>(device_data->game)->batman_mv, pipeline);
+}
+
 class BatmanTheTelltaleSeries final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
 {
    // Optional helper to hide ugly casts
@@ -178,17 +196,20 @@ public:
       Mcp::RegisterToggles({{"mv.enable", &BatmanMotionVectors::g_enable}, {"mv.fill", &BatmanMotionVectors::g_fill_enable}});
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
+#endif
       // The fill of the sentinel pixels before DLSS (see "Luma_Batman_MVFill.hlsl" and "BatmanMotionVectors::Fill()")
       native_shaders_definitions.emplace(BatmanMotionVectors::kFillShaderName, ShaderDefinition{"Luma_Batman_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
-      // Motion vectors stage a: the constant buffer shadows (see "constant_capture.h"), registered once (ReShade can init the addon more than once)
-      static bool constant_capture_registered = false;
-      if (!std::exchange(constant_capture_registered, true))
+      // Motion vectors: the constant buffer shadows (see "constant_capture.h") and the input layouts' elements (see "motion_vectors.h"), in all builds.
+      // Registered once (ReShade can init the addon more than once)
+      static bool motion_vectors_registered = false;
+      if (!std::exchange(motion_vectors_registered, true))
       {
          reshade::register_event<reshade::addon_event::map_buffer_region>(ConstantCapture::OnMapBufferRegion);
          reshade::register_event<reshade::addon_event::unmap_buffer_region>(ConstantCapture::OnUnmapBufferRegion);
          reshade::register_event<reshade::addon_event::update_buffer_region>(ConstantCapture::OnUpdateBufferRegion);
+         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipelineMotionVectors);
+         reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipelineMotionVectors);
       }
-#endif
 
       // You can add shader defines that will end up in the advanced settings for users to modify here.
       // These will be defined in the shaders, so they can be used to do static branches in them.
@@ -283,6 +304,7 @@ public:
    // which the display composition blends with its own paper white. Returns true if the draw was replaced (by the redirect).
    bool TryDrawUIOnUITexture(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, std::function<void()>* original_draw_dispatch_func)
    {
+      BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       // Note: "is_custom_pass" is true for any draw whose shader Luma replaced (e.g. our tonemap), so it can't be used to skip draws here
       if ((stages & reshade::api::shader_stage::all_graphics) == 0)
          return false;
@@ -430,6 +452,7 @@ public:
    // Motion vectors step 1: copies the skinned vertices the skinning compute shader is about to overwrite (u0, still last frame's) into a buffer kept per u0
    void CopySkinnedPreviousVertices(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data)
    {
+      BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       auto& game_device_data = GetGameDeviceData(device_data);
       const uint32_t frame = cb_luma_global_settings.FrameIndex;
       g_skin_dispatches_frame++;
@@ -483,10 +506,8 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
-#if DEVELOPMENT
       // Motion vectors stage a: records the scene draws' vertex constants (reads only, see "constant_capture.h")
       ConstantCapture::OnDrawOrDispatch(native_device_context, stages, original_shader_hashes);
-#endif
       // Before any early return below: the skinning dispatch's previous frame copy is taken before the dispatch runs (the dispatch itself isn't changed)
       if (original_shader_hashes.Contains(0xCA3E1CA3, reshade::api::shader_stage::compute))
          CopySkinnedPreviousVertices(native_device, native_device_context, device_data);
@@ -570,22 +591,26 @@ public:
       return result;
    }
 
-   // The float scene for the HDR10 output (see "OnDrawOrDispatch()"), (re)created at the swapchain's size
+   // The float scene for the HDR10 output (see "OnDrawOrDispatch()"), (re)created at the swapchain's size.
+   // No lock is held across the D3D creations: they are made first, then stored under "resources_mutex".
    ID3D11RenderTargetView* GetHDR10SceneRTV(ID3D11Device* native_device, DeviceData& device_data, ID3D11Texture2D* back_buffer)
    {
+      BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       auto& game_device_data = GetGameDeviceData(device_data);
-      const std::lock_guard lock(game_device_data.resources_mutex);
       D3D11_TEXTURE2D_DESC back_buffer_desc;
       back_buffer->GetDesc(&back_buffer_desc);
-      if (game_device_data.hdr10_scene_texture)
       {
-         D3D11_TEXTURE2D_DESC desc;
-         game_device_data.hdr10_scene_texture->GetDesc(&desc);
-         if (desc.Width == back_buffer_desc.Width && desc.Height == back_buffer_desc.Height)
-            return game_device_data.hdr10_scene_rtv.get();
-         game_device_data.hdr10_scene_rtv.reset();
-         game_device_data.hdr10_scene_srv.reset();
-         game_device_data.hdr10_scene_texture.reset();
+         const std::lock_guard lock(game_device_data.resources_mutex);
+         if (game_device_data.hdr10_scene_texture)
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            game_device_data.hdr10_scene_texture->GetDesc(&desc);
+            if (desc.Width == back_buffer_desc.Width && desc.Height == back_buffer_desc.Height)
+               return game_device_data.hdr10_scene_rtv.get();
+            game_device_data.hdr10_scene_rtv.reset();
+            game_device_data.hdr10_scene_srv.reset();
+            game_device_data.hdr10_scene_texture.reset();
+         }
       }
       D3D11_TEXTURE2D_DESC desc = {};
       desc.Width = back_buffer_desc.Width;
@@ -596,20 +621,22 @@ public:
       desc.SampleDesc.Count = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, game_device_data.hdr10_scene_texture.put())) || FAILED(native_device->CreateRenderTargetView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_rtv.put())) || FAILED(native_device->CreateShaderResourceView(game_device_data.hdr10_scene_texture.get(), nullptr, game_device_data.hdr10_scene_srv.put())))
-      {
-         game_device_data.hdr10_scene_rtv.reset();
-         game_device_data.hdr10_scene_srv.reset();
-         game_device_data.hdr10_scene_texture.reset();
+      ComPtr<ID3D11Texture2D> texture;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, texture.put())) || FAILED(native_device->CreateRenderTargetView(texture.get(), nullptr, rtv.put())) || FAILED(native_device->CreateShaderResourceView(texture.get(), nullptr, srv.put())))
          return nullptr;
-      }
+      const std::lock_guard lock(game_device_data.resources_mutex);
+      game_device_data.hdr10_scene_texture = texture;
+      game_device_data.hdr10_scene_rtv = rtv;
+      game_device_data.hdr10_scene_srv = srv;
       return game_device_data.hdr10_scene_rtv.get();
    }
 
-#if DEVELOPMENT
    // RCAS's SRV-bindable copy of the scene, recreated on a size or format change. Returns false if it can't be created.
    bool PrepareRCASSource(ID3D11Device* native_device, BatmanTheTelltaleSeriesGameDeviceData& game_device_data, const D3D11_TEXTURE2D_DESC& scene_desc)
    {
+      BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       if (game_device_data.rcas_source_texture && game_device_data.rcas_source_srv)
       {
          D3D11_TEXTURE2D_DESC copy_desc = {};
@@ -639,6 +666,7 @@ public:
    // Returns false, with the scene left as it is, if SR isn't on, isn't ready, or didn't draw.
    bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data)
    {
+      BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
       const auto sr_implementation_it = sr_implementations.find(device_data.sr_type);
@@ -651,7 +679,10 @@ public:
 
       // The motion vectors of this frame (none if no scene draw was drawn yet)
       if (BatmanMotionVectors::g_drawn_frame == 0 || !game_device_data.batman_mv.texture || !game_device_data.batman_mv.srv)
+      {
+         BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, no scene draw with mod motion vectors this frame");
          return false;
+      }
 
       // The scene: t0 of the bloom prefilter
       ComPtr<ID3D11ShaderResourceView> srv_scene;
@@ -739,6 +770,7 @@ public:
       {
          draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
          compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
+         BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, motion vectors fill refused");
          return fail();
       }
 
@@ -784,7 +816,11 @@ public:
       compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
 
       if (!dlss_succeeded)
+      {
+         BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, the SR draw failed");
          return fail();
+      }
+      BatmanMotionVectors::LogOnce(reshade::log::level::info, "Batman: DLSS running with mod motion vectors");
 
       native_device_context->CopyResource(scene_texture.get(), game_device_data.dlss_output_texture.get());
 
@@ -808,22 +844,17 @@ public:
       }
       return true;
    }
-#endif
 
    DrawOrDispatchOverrideType OnDrawOrDispatchBatman(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func)
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
-#if DEVELOPMENT
       // Scene draws (the same target test as the motion vector draws, see "IsSceneDraw()" in "motion_vectors.h"): the scene's depth is remembered for DLSS
       const bool is_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
       ComPtr<ID3D11Resource> scene_depth;
       const bool scene_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, device_data, scene_depth);
       if (scene_draw)
          game_device_data.scene_depth_resource = scene_depth;
-#else
-      const bool scene_draw = false;
-#endif
 
       // DLSS jitter: the scene draws are shifted by this frame's sub-pixel jitter (see "OnPresent()"), the motion vector draw included
       const bool apply_jitter = scene_draw && (g_dlss_jitter_x != 0.f || g_dlss_jitter_y != 0.f);
@@ -848,11 +879,9 @@ public:
       }
 
       bool replaced = false;
-#if DEVELOPMENT
       // Motion vectors: the scene draw is drawn again with the motion vector shaders (b9 stays zero: the motion vectors are unjittered)
       if (is_draw && BatmanMotionVectors::TryDraw(native_device, native_device_context, cmd_list_data, device_data, game_device_data.batman_mv, game_device_data.skinned_previous, original_shader_hashes, original_draw_dispatch_func))
          replaced = true;
-#endif
       if (!replaced && jittered)
       {
          (*original_draw_dispatch_func)();
@@ -868,9 +897,7 @@ public:
       {
          game_device_data.dlss_tried_frame = true;
          device_data.taa_detected = true; // The overlay's SR tick: the anti-aliasing that DLSS replaces runs
-#if DEVELOPMENT
          TryDrawDLSS(native_device, native_device_context, device_data, game_device_data);
-#endif
       }
 
       // DLSS replaced the anti-aliasing this frame: the SMAA edge and weight passes are cancelled. The neighborhood blend (0xA2F34C2E, which also starts the UI phase,
@@ -916,13 +943,9 @@ public:
    }
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
-#if DEVELOPMENT
       ConstantCapture::OnPresent();
-#endif
       auto& game_device_data = GetGameDeviceData(device_data);
-#if DEVELOPMENT
       BatmanMotionVectors::OnPresent(game_device_data.batman_mv);
-#endif
       game_device_data.scene_depth_resource.reset();
       game_device_data.dlss_scene_frame = false;
       game_device_data.dlss_tried_frame = false;

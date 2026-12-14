@@ -2,19 +2,19 @@
 
 // Motion vectors, stage b2: the scene draws (recorded by "constant_capture.h", before the bloom prefilter) are drawn again with patched shaders,
 // which write the motion vectors of every pixel to an extra target (RT slot 4). Everything else draws normally. No upscaler reads it yet.
-// Development builds only (see "main.cpp").
-
-#if DEVELOPMENT
+// Runs in every build (see "main.cpp"). The input layouts' elements are captured by the mod (see "InputElement"), the shader bytecode is the pipeline cache's.
 
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -23,6 +23,17 @@
 
 namespace BatmanMotionVectors
 {
+   // Set while the mod creates its own D3D objects (on this thread): ReShade raises init_pipeline for the shaders and input layouts created,
+   // and those must not be captured (the handlers return at once). RAII, nestable.
+   inline thread_local bool g_creating_own_objects = false;
+   struct CreatingOwnObjects
+   {
+      bool previous = g_creating_own_objects;
+      CreatingOwnObjects() { g_creating_own_objects = true; }
+      ~CreatingOwnObjects() { g_creating_own_objects = previous; }
+      CreatingOwnObjects(const CreatingOwnObjects&) = delete;
+      CreatingOwnObjects& operator=(const CreatingOwnObjects&) = delete;
+   };
    // The layout of the patches (see "motion_vector_patch.h"): the previous frame's constants at b10-b13, the zero jitter at b9, the motion vector target at RT slot 4
    inline const MotionVectorPatch::Layout kLayout = MotionVectorPatch::Batman::MakeLayout();
    // The vertex input slot of the previous position (the added input element reads it)
@@ -45,6 +56,34 @@ namespace BatmanMotionVectors
    inline uint32_t g_refused_blend_frame = 0, g_refused_blend_last_frame = 0;
    inline uint32_t g_refused_shader_frame = 0, g_refused_shader_last_frame = 0;
    inline uint32_t g_skinned_prev_bound_frame = 0, g_skinned_prev_bound_last_frame = 0;
+
+   // One element of an input layout, as the game created it. The semantic name is owned here (the layout's own pointers aren't kept).
+   struct InputElement
+   {
+      std::string semantic;
+      D3D11_INPUT_ELEMENT_DESC desc = {};
+   };
+
+   // A failure reason or a notable event, logged once per distinct text (all builds)
+   inline void LogOnce(reshade::log::level level, const std::string& text)
+   {
+      static std::mutex mutex;
+      static std::unordered_set<std::string> logged;
+      const std::lock_guard lock(mutex);
+      if (logged.insert(text).second)
+         reshade::log::message(level, text.c_str());
+   }
+
+   // The pipeline capture (see "OnInitPipelineInputLayout()", "OnInitPipelineShaderBytecode()"): its own mutex, held only for map accesses (never across a D3D call,
+   // and never taken while "State::mutex" is held)
+   struct Capture
+   {
+      std::mutex mutex;
+      // The elements of every input layout created by the game, keyed by the layout (erased at destruction)
+      std::unordered_map<const ID3D11InputLayout*, std::vector<InputElement>> input_layout_elements;
+      // The bytecode of every VS/PS pipeline created by the game, keyed by the pipeline handle (erased at destruction). Core's pipeline cache is the fallback
+      std::unordered_map<uint64_t, std::vector<uint8_t>> pipeline_bytecode;
+   };
 
    struct PatchedVertexShader
    {
@@ -82,6 +121,8 @@ namespace BatmanMotionVectors
          ComPtr<ID3D11InputLayout> augmented; // null if it couldn't be created
       };
       std::map<std::pair<ID3D11InputLayout*, uint32_t>, AugmentedLayout> input_layouts;
+      // The pipeline capture (own mutex)
+      Capture capture;
    };
 
    // Once per present: the counters of the finished frame, and the target is cleared again next frame
@@ -177,6 +218,7 @@ namespace BatmanMotionVectors
 
    inline bool EnsureTarget(ID3D11Device* device, State& state, UINT width, UINT height)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       if (state.texture.get())
       {
          D3D11_TEXTURE2D_DESC desc = {};
@@ -201,13 +243,17 @@ namespace BatmanMotionVectors
       }
       if (typed_uav_load)
          device->CreateUnorderedAccessView(state.texture.get(), nullptr, state.uav.put()); // null on failure, the fill is then refused
-      state.cleared = false;
+      {
+         const std::lock_guard lock(state.mutex); // no D3D call under it
+         state.cleared = false;
+      }
       return true;
    }
 
    // b9: zeros, until the jitter is applied
    inline ID3D11Buffer* GetJitterBuffer(ID3D11Device* device, State& state)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       if (!state.jitter.get())
       {
          D3D11_BUFFER_DESC desc = {};
@@ -226,6 +272,7 @@ namespace BatmanMotionVectors
    // The dynamic copy of the previous frame's constants of one vertex slot (b10 + slot)
    inline ID3D11Buffer* GetPreviousBuffer(ID3D11Device* device, State& state, UINT slot)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       if (!state.previous[slot].get())
       {
          D3D11_BUFFER_DESC desc = {};
@@ -239,21 +286,40 @@ namespace BatmanMotionVectors
       return state.previous[slot].get();
    }
 
-   // The original shader's bytecode, from the pipeline cache (the caller holds "s_mutex_generic")
-   inline bool FindPipelineBytecode(DeviceData& device_data, reshade::api::pipeline pipeline, const uint8_t*& code, size_t& size)
+   // The original shader's bytecode of a pipeline: the mod's copy first, then Core's pipeline cache (the caller holds "s_mutex_generic" shared). Copied into "out".
+   inline bool FindPipelineBytecode(DeviceData& device_data, State& state, reshade::api::pipeline pipeline, std::vector<uint8_t>& out)
    {
+      {
+         const std::lock_guard lock(state.capture.mutex);
+         if (const auto it = state.capture.pipeline_bytecode.find(pipeline.handle); it != state.capture.pipeline_bytecode.end() && !it->second.empty())
+         {
+            out = it->second;
+            return true;
+         }
+      }
       const auto it = device_data.pipeline_cache_by_pipeline_handle.find(pipeline.handle);
       if (it == device_data.pipeline_cache_by_pipeline_handle.end() || !it->second->subobjects_cache)
          return false;
-      const auto* desc = static_cast<const reshade::api::shader_desc*>(it->second->subobjects_cache[0].data);
-      code = static_cast<const uint8_t*>(desc->code);
-      size = desc->code_size;
-      return code != nullptr && size != 0;
+      // One shader per DX11 pipeline: the first shader subobject (an input layout may come before it)
+      for (uint32_t i = 0; i < it->second->subobject_count; i++)
+      {
+         const reshade::api::pipeline_subobject& subobject = it->second->subobjects_cache[i];
+         if (subobject.type != reshade::api::pipeline_subobject_type::vertex_shader && subobject.type != reshade::api::pipeline_subobject_type::pixel_shader)
+            continue;
+         const auto* desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+         if (!desc->code || desc->code_size == 0)
+            return false;
+         const auto* code = static_cast<const uint8_t*>(desc->code);
+         out.assign(code, code + desc->code_size);
+         return true;
+      }
+      return false;
    }
 
    // The patched vertex shader of a hash (lazily, once), refused ones are kept as null
    inline const PatchedVertexShader& GetVertexShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       {
          const std::lock_guard lock(state.mutex);
          if (const auto it = state.vertex_shaders.find(hash); it != state.vertex_shaders.end())
@@ -263,10 +329,9 @@ namespace BatmanMotionVectors
       std::string error = "no bytecode";
       {
          const std::shared_lock lock(s_mutex_generic);
-         const uint8_t* code = nullptr;
-         size_t size = 0;
-         if (FindPipelineBytecode(device_data, pipeline, code, size))
-            patched.bytecode = MotionVectorPatch::PatchVertexShader(code, size, kLayout, &error, &patched.redirect);
+         std::vector<uint8_t> original;
+         if (FindPipelineBytecode(device_data, state, pipeline, original))
+            patched.bytecode = MotionVectorPatch::PatchVertexShader(original.data(), original.size(), kLayout, &error, &patched.redirect);
       }
       if (!patched.bytecode.empty())
       {
@@ -277,7 +342,11 @@ namespace BatmanMotionVectors
             patched.bytecode.clear();
          }
       }
+      if (!patched.shader.get())
+         LogOnce(reshade::log::level::warning, std::format("Batman: motion vectors VS 0x{:08X} patch refused ({})", hash, error));
+#if DEVELOPMENT
       reshade::log::message(patched.shader.get() ? reshade::log::level::info : reshade::log::level::warning, std::format("[Batman MV] VS 0x{:08X} {}", hash, patched.shader.get() ? std::string("patched") : error).c_str());
+#endif
       const std::lock_guard lock(state.mutex);
       return state.vertex_shaders.try_emplace(hash, std::move(patched)).first->second;
    }
@@ -285,6 +354,7 @@ namespace BatmanMotionVectors
    // The patched pixel shader of a hash (lazily, once), refused ones are kept as null
    inline const PatchedPixelShader& GetPixelShader(ID3D11Device* device, DeviceData& device_data, State& state, reshade::api::pipeline pipeline, uint32_t hash)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       {
          const std::lock_guard lock(state.mutex);
          if (const auto it = state.pixel_shaders.find(hash); it != state.pixel_shaders.end())
@@ -295,10 +365,9 @@ namespace BatmanMotionVectors
       std::vector<uint8_t> bytecode;
       {
          const std::shared_lock lock(s_mutex_generic);
-         const uint8_t* code = nullptr;
-         size_t size = 0;
-         if (FindPipelineBytecode(device_data, pipeline, code, size))
-            bytecode = MotionVectorPatch::PatchPixelShader(code, size, kLayout, &error);
+         std::vector<uint8_t> original;
+         if (FindPipelineBytecode(device_data, state, pipeline, original))
+            bytecode = MotionVectorPatch::PatchPixelShader(original.data(), original.size(), kLayout, &error);
       }
       if (!bytecode.empty())
       {
@@ -308,7 +377,11 @@ namespace BatmanMotionVectors
             patched.shader.reset();
          }
       }
+      if (!patched.shader.get())
+         LogOnce(reshade::log::level::warning, std::format("Batman: motion vectors PS 0x{:08X} patch refused ({})", hash, error));
+#if DEVELOPMENT
       reshade::log::message(patched.shader.get() ? reshade::log::level::info : reshade::log::level::warning, std::format("[Batman MV] PS 0x{:08X} {}", hash, patched.shader.get() ? std::string("patched") : error).c_str());
+#endif
       const std::lock_guard lock(state.mutex);
       return state.pixel_shaders.try_emplace(hash, std::move(patched)).first->second;
    }
@@ -316,6 +389,7 @@ namespace BatmanMotionVectors
    // The game's input layout plus the previous position element (see "PreviousInputRedirect"), cached by the original layout and the vertex shader. Null if it can't be created.
    inline ComPtr<ID3D11InputLayout> GetAugmentedInputLayout(ID3D11Device* device, State& state, const ComPtr<ID3D11InputLayout>& original, uint32_t vertex_hash, const std::vector<D3D11_INPUT_ELEMENT_DESC>& descs, const D3D11_INPUT_ELEMENT_DESC& source, const PatchedVertexShader& vertex)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       const auto key = std::make_pair(original.get(), vertex_hash);
       {
          const std::lock_guard lock(state.mutex);
@@ -332,7 +406,7 @@ namespace BatmanMotionVectors
       ComPtr<ID3D11InputLayout> augmented;
       if (FAILED(device->CreateInputLayout(augmented_descs.data(), UINT(augmented_descs.size()), vertex.bytecode.data(), vertex.bytecode.size(), augmented.put())))
       {
-         reshade::log::message(reshade::log::level::warning, std::format("[Batman MV] input layout for VS 0x{:08X} refused", vertex_hash).c_str());
+         LogOnce(reshade::log::level::warning, "Batman: motion vectors input layout refused");
          augmented.reset();
       }
       const std::lock_guard lock(state.mutex);
@@ -442,6 +516,7 @@ namespace BatmanMotionVectors
    // it. False if the fill can't run, then DLSS must not run either (the sentinel would reach it).
    inline bool Fill(ID3D11Device* device, ID3D11DeviceContext* context, State& state, ID3D11Resource* depth, ID3D11ComputeShader* shader, UINT width, UINT height)
    {
+      const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
       if (!shader || !state.texture.get() || !state.uav.get())
          return false;
       struct FillConstants
@@ -554,17 +629,19 @@ namespace BatmanMotionVectors
          return false;
       }
 
-      // The target is cleared at the first scene draw of the frame
+      // The target is cleared at the first scene draw of the frame (its creation holds no lock, the flag is read under the lock)
+      if (!EnsureTarget(native_device, state, width, height))
+         return false;
+      bool clear_target = false;
       {
          const std::lock_guard lock(state.mutex);
-         if (!EnsureTarget(native_device, state, width, height))
-            return false;
-         if (!state.cleared)
-         {
-            state.cleared = true;
-            const FLOAT sentinel[4] = {kSentinel, kSentinel, 0.f, 0.f};
-            native_device_context->ClearRenderTargetView(state.rtv.get(), sentinel);
-         }
+         clear_target = !state.cleared;
+         state.cleared = true;
+      }
+      if (clear_target)
+      {
+         const FLOAT sentinel[4] = {kSentinel, kSentinel, 0.f, 0.f};
+         native_device_context->ClearRenderTargetView(state.rtv.get(), sentinel);
       }
 
       // Opaque scene draws only
@@ -586,6 +663,12 @@ namespace BatmanMotionVectors
       // Shaders
       const uint32_t vertex_hash = original_shader_hashes.vertex_shaders[0];
       const uint32_t pixel_hash = original_shader_hashes.pixel_shaders[0];
+      // A draw without a (known) pixel shader or vertex shader, e.g. depth only: nothing to patch, drawn normally, no warning
+      if (vertex_hash == 0xFFFFFFFF || pixel_hash == 0xFFFFFFFF || !cmd_list_data.pipeline_state_original_vertex_shader.handle || !cmd_list_data.pipeline_state_original_pixel_shader.handle)
+      {
+         g_refused_shader_frame++;
+         return false;
+      }
       const PatchedVertexShader& vertex = GetVertexShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_vertex_shader, vertex_hash);
       const PatchedPixelShader& pixel = GetPixelShader(native_device, device_data, state, cmd_list_data.pipeline_state_original_pixel_shader, pixel_hash);
       if (!vertex.shader.get() || !pixel.shader.get())
@@ -606,23 +689,31 @@ namespace BatmanMotionVectors
       ComPtr<ID3D11InputLayout> draw_layout = input_layout;
       const bool redirected = vertex.redirect.redirected;
       D3D11_INPUT_ELEMENT_DESC source_element = {};
+      // The layout's elements (their semantic names owned by "elements", which outlives the descs built from them)
+      std::vector<InputElement> elements;
+      std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
       if (redirected)
       {
-         std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
          {
-            const std::shared_lock lock(device_data.mutex);
+            const std::lock_guard lock(state.capture.mutex);
             if (!input_layout.get())
             {
                g_refused_shader_frame++;
                return false;
             }
-            const auto descs_it = device_data.input_layouts_descs.find(input_layout.get());
-            if (descs_it == device_data.input_layouts_descs.end())
+            const auto elements_it = state.capture.input_layout_elements.find(input_layout.get());
+            if (elements_it == state.capture.input_layout_elements.end())
             {
                g_refused_shader_frame++;
                return false;
             }
-            descs = descs_it->second;
+            elements = elements_it->second;
+         }
+         for (const InputElement& element : elements)
+         {
+            D3D11_INPUT_ELEMENT_DESC desc = element.desc;
+            desc.SemanticName = element.semantic.c_str();
+            descs.push_back(desc);
          }
          bool found = false;
          for (const D3D11_INPUT_ELEMENT_DESC& element : descs)
@@ -739,6 +830,68 @@ namespace BatmanMotionVectors
       context_1->VSSetConstantBuffers1(kLayout.jitter_slot, 5, saved_cbs.buffers, saved_cbs.first, saved_cbs.num);
       return true;
    }
+   // "init_pipeline" (all builds): copies the elements of the input layout subobject, keyed by the layout (the pipeline handle, as Core does in development builds)
+   inline void OnInitPipelineInputLayout(State& state, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects, reshade::api::pipeline pipeline)
+   {
+      if (g_creating_own_objects)
+         return;
+      for (uint32_t i = 0; i < subobject_count; i++)
+      {
+         const reshade::api::pipeline_subobject& subobject = subobjects[i];
+         if (subobject.type != reshade::api::pipeline_subobject_type::input_layout || !subobject.data)
+            continue;
+         std::vector<InputElement> elements;
+         const auto* input_elements = static_cast<const reshade::api::input_element*>(subobject.data);
+         for (uint32_t j = 0; j < subobject.count; j++)
+         {
+            const reshade::api::input_element& input = input_elements[j];
+            InputElement element;
+            element.desc.InputSlot = input.buffer_binding;
+            element.desc.Format = DXGI_FORMAT(input.format);
+            element.desc.AlignedByteOffset = input.offset;
+            element.desc.InputSlotClass = input.instance_step_rate > 0 ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA;
+            element.desc.InstanceDataStepRate = input.instance_step_rate;
+            element.desc.SemanticIndex = input.semantic_index;
+            element.semantic = input.semantic ? input.semantic : "TEXCOORD";
+            if (!input.semantic)
+               element.desc.SemanticIndex = input.location; // Unnamed elements are TEXCOORD by location (as Core does)
+            elements.push_back(std::move(element));
+         }
+         const std::lock_guard lock(state.capture.mutex);
+         state.capture.input_layout_elements[reinterpret_cast<ID3D11InputLayout*>(uintptr_t(pipeline.handle))] = std::move(elements);
+         return;
+      }
+   }
+
+   // "init_pipeline" (all builds): copies the bytecode of a VS or PS pipeline (once, at creation), keyed by the pipeline handle
+   inline void OnInitPipelineShaderBytecode(State& state, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects, reshade::api::pipeline pipeline)
+   {
+      if (g_creating_own_objects)
+         return;
+      for (uint32_t i = 0; i < subobject_count; i++)
+      {
+         const reshade::api::pipeline_subobject& subobject = subobjects[i];
+         if ((subobject.type != reshade::api::pipeline_subobject_type::vertex_shader && subobject.type != reshade::api::pipeline_subobject_type::pixel_shader) || !subobject.data)
+            continue;
+         const auto* desc = static_cast<const reshade::api::shader_desc*>(subobject.data);
+         if (!desc->code || desc->code_size == 0)
+            return;
+         const auto* code = static_cast<const uint8_t*>(desc->code);
+         std::vector<uint8_t> copy(code, code + desc->code_size);
+         const std::lock_guard lock(state.capture.mutex);
+         state.capture.pipeline_bytecode[pipeline.handle] = std::move(copy);
+         return;
+      }
+   }
+
+   // "destroy_pipeline" (all builds): forgets the elements and the bytecode of a destroyed pipeline (its address can come back)
+   inline void OnDestroyPipelineInputLayout(State& state, reshade::api::pipeline pipeline)
+   {
+      if (g_creating_own_objects)
+         return;
+      const std::lock_guard lock(state.capture.mutex);
+      state.capture.input_layout_elements.erase(reinterpret_cast<ID3D11InputLayout*>(uintptr_t(pipeline.handle)));
+      state.capture.pipeline_bytecode.erase(pipeline.handle);
+   }
 } // namespace BatmanMotionVectors
 
-#endif // DEVELOPMENT
