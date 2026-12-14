@@ -20,8 +20,11 @@
 #define CHECK_GRAPHICS_API_COMPATIBILITY 1
 // AMD RCAS sharpening
 #define ENABLE_RCAS 1
+// Lifts the game's 4.0 per-material light clamp in the pixel shader bytecode as they are created (see "light_cap_patch.h")
+#define LUMA_PATCH_BYTECODE_SYNC 1
 
 #include "..\..\Core\core.hpp"
+#include "light_cap_patch.h"
 #include <mutex>
 #include <unordered_map>
 
@@ -139,6 +142,30 @@ class TheWalkingDeadDefinitiveSeries final : public Game // Go view "Source/Core
    }
 
 public:
+   // Lifts the game's 4.0 light clamp when the pixel shader is created (see "light_cap_patch.h"). The 12 bytes of three 4.0f are a cheap
+   // reject first: most shaders don't have them, so nothing is copied for them.
+   std::unique_ptr<std::byte[]> PatchShaderBytecodeSync(const std::byte* code, size_t& size, reshade::api::pipeline_subobject_type type, uint64_t shader_hash, const std::byte* shader_object, size_t shader_object_size) override
+   {
+      if (type != reshade::api::pipeline_subobject_type::pixel_shader || !code || size < 12 || size % sizeof(uint32_t) != 0)
+         return nullptr;
+      constexpr uint32_t four_bits = std::bit_cast<uint32_t>(TelltaleLightCap::kVanillaCap);
+      constexpr std::array<uint8_t, 12> four_x3 = {uint8_t(four_bits), uint8_t(four_bits >> 8), uint8_t(four_bits >> 16), uint8_t(four_bits >> 24), uint8_t(four_bits), uint8_t(four_bits >> 8), uint8_t(four_bits >> 16), uint8_t(four_bits >> 24), uint8_t(four_bits), uint8_t(four_bits >> 8), uint8_t(four_bits >> 16), uint8_t(four_bits >> 24)};
+      const auto* const code_bytes = reinterpret_cast<const uint8_t*>(code);
+      if (std::search(code_bytes, code_bytes + size, four_x3.begin(), four_x3.end()) == code_bytes + size)
+         return nullptr;
+      // "code" starts after the SHEX/SHDR version and length tokens, which "Lift" needs, so prepend them (length = total token count).
+      std::vector<uint8_t> program(size + 8);
+      const uint32_t program_header[2] = {0u, uint32_t((size + 8) / sizeof(uint32_t))};
+      std::memcpy(program.data(), program_header, 8);
+      std::memcpy(program.data() + 8, code, size);
+      if (TelltaleLightCap::Lift(program.data(), program.size()) == 0)
+         return nullptr;
+      auto patched = std::make_unique<std::byte[]>(size);
+      std::memcpy(patched.get(), program.data() + 8, size);
+      std::atomic_ref<uint32_t>(TelltaleLightCap::g_patched_shaders).fetch_add(1, std::memory_order_relaxed);
+      return patched;
+   }
+
    // You can define any data to initialize once here
    void OnInit(bool async) override
    {
@@ -155,6 +182,8 @@ public:
       // For the MCP "luma_dev_values" tool
       Mcp::RegisterToggles({{"DLSS MV Flip X", &g_dlss_mv_flip_x}, {"DLSS MV Flip Y", &g_dlss_mv_flip_y}, {"DLSS MVs Jittered", &g_dlss_mvs_jittered}, {"DLSS MV Jitter Removal", &g_dlss_mv_jitter_removal}, {"DLSS Hardware Depth", &g_dlss_hardware_depth}});
       Mcp::RegisterCounters({{"dlss.draws", &g_dlss_draws_last_frame}});
+      // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
+      Mcp::RegisterCounters({{"lightcap.patched_shaders", &TelltaleLightCap::g_patched_shaders}});
 #endif
 
       // You can add shader defines that will end up in the advanced settings for users to modify here.
