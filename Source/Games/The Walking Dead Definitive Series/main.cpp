@@ -287,7 +287,7 @@ public:
       auto& game_device_data = GetGameDeviceData(device_data);
 
       // The scene grade's pixel shaders: the UI draws after them
-      static const uint32_t ui_phase_start_pixel_shader_hashes[] = {0x70F2E90E, 0xF0D113B3, 0xB4511668, 0x0855D3C9, 0xF3B2850E, 0x588F0A7D, 0x71E80209, 0x1AF00D20, 0x2A9397C5, 0xF51A688D, 0x0A252228, 0x50D40DD5};
+      static const uint32_t ui_phase_start_pixel_shader_hashes[] = {0x70F2E90E, 0xF0D113B3, 0xB4511668, 0x0855D3C9, 0xF3B2850E, 0x588F0A7D, 0x71E80209, 0x1AF00D20, 0x2A9397C5, 0xF51A688D, 0x0A252228, 0x50D40DD5, 0x70170639, 0xE5BFCF53, 0xF29AB300};
       if (original_shader_hashes.Contains(0xD502A098, reshade::api::shader_stage::pixel))
       {
          game_device_data.mask_composite_drawn = true;
@@ -1171,7 +1171,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
 #if !DEVELOPMENT // Put shaders that a previous version of the mod used but has ever since been deleted here, so that users updating the mod from an older version won't accidentally load them
       old_shader_file_names.emplace("Bloom_0xDC9373A8.ps_5_0.hlsl");
+      old_shader_file_names.emplace("Tonemap_0x70F2E90E_0xF0D113B3_0xB4511668_0x0855D3C9_0xF3B2850E_0x588F0A7D_0x71E80209_0x1AF00D20_0x2A9397C5_0x0A252228.ps_5_0.hlsl");
 #endif
+
+      // The grade/tonemap permutations share "Tonemap_0x########.ps_5_0.hlsl" (a full hash list in the file name would pass the 260 character path limit)
+      redirected_shader_hashes["Tonemap"] = {"70F2E90E", "F0D113B3", "B4511668", "0855D3C9", "F3B2850E", "588F0A7D", "71E80209", "1AF00D20", "2A9397C5", "0A252228", "70170639", "E5BFCF53", "F29AB300"};
 
       // Create your game sub-class instance (it will be automatically destroyed on exit).
       // You do not need to do this if you have no custom data to store.

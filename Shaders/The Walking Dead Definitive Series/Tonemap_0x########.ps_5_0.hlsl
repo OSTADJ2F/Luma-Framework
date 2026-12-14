@@ -9,6 +9,9 @@
 //   0x0855D3C9 = tonemap without a grade: scene, then the same clamp, curve and vignette, all in cb0
 //   0xF3B2850E = tonemap without a grade: scene, then the vignette only (no white clamp, no curve), all in cb0
 //   0x588F0A7D = Season 2 menu tonemap: luminance Reinhard (cb0[4]), no grade, no vignette
+//   0x70170639 = tonemap without a grade: scene (t0), the 0xB4511668 clamp, curve and vignette (cb1), then a radial blend toward t1 (cb1[18], cb0[7].z)
+//   0xE5BFCF53 = 0x0A252228 without the cb2 grade: DOF composite (cb1), the clamp, curve and vignette, then a radial blend toward t3
+//   0xF29AB300 = 0xB4511668 plus a levels/gamma after the vignette (cb1[10]: saturate(c*x+y) then pow z)
 // The vanilla math is a vertical colour gradient and a per-channel gamma-like curve on the luminance term, then a scene x 2 grade.
 // The chain is linear space. TONEMAP_TYPE == 0 is the exact vanilla dump for every hash.
 // TONEMAP_TYPE >= 1:
@@ -24,7 +27,7 @@
 #include "../Includes/Tonemap.hlsl"
 
 // Hashes without a grade read the scene straight from t0 and only use cb0.
-#if _0855D3C9 || _F3B2850E || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5
+#if _0855D3C9 || _F3B2850E || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5 || _70170639
 #define TWD_NO_GRADE 1
 #endif
 
@@ -38,6 +41,11 @@ cbuffer cb0 : register(b0)
 {
   float4 cb0[41];
 }
+#elif _70170639 || _E5BFCF53
+cbuffer cb0 : register(b0)
+{
+  float4 cb0[8];
+}
 #elif TWD_NO_GRADE
 cbuffer cb0 : register(b0)
 {
@@ -50,7 +58,7 @@ cbuffer cb0 : register(b0)
 }
 #endif
 
-#if _70F2E90E || _B4511668 || _0A252228
+#if _70F2E90E || _B4511668 || _0A252228 || _F29AB300
 #define GRADE_CB cb2
 cbuffer cb1 : register(b1)
 {
@@ -71,13 +79,23 @@ cbuffer cb1 : register(b1)
 {
   float4 cb1[8];
 }
+#elif _70170639 || _E5BFCF53
+// No grade, but cb1 holds the tonemap constants (0xE5BFCF53 also has its DOF constants there).
+cbuffer cb1 : register(b1)
+{
+#if _E5BFCF53
+  float4 cb1[41];
+#else
+  float4 cb1[40];
+#endif
+}
 #elif TWD_NO_GRADE
 // No grade constants: the tonemap reads cb0 only.
 #else
 #error "Tonemap_0x70F2E90E_0xF0D113B3_0xB4511668_0x0855D3C9_0xF3B2850E: define _70F2E90E, _F0D113B3, _B4511668, _0855D3C9 or _F3B2850E"
 #endif
 
-#if _B4511668 || _0A252228
+#if _B4511668 || _F29AB300 || _0A252228 || _70170639 || _E5BFCF53
 #define TM_CB cb1
 #elif TWD_NO_GRADE
 #define TM_CB cb0
@@ -85,11 +103,25 @@ cbuffer cb1 : register(b1)
 
 SamplerState s0 : register(s0);
 Texture2D<float4> t0 : register(t0);
-#if _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228
+#if _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228 || _E5BFCF53
 SamplerState s1 : register(s1);
 SamplerState s2 : register(s2);
 Texture2D<float4> t1 : register(t1);
 Texture2D<float4> t2 : register(t2);
+#elif _70170639
+SamplerState s1 : register(s1);
+Texture2D<float4> t1 : register(t1);
+#endif
+#if _E5BFCF53
+SamplerState s3 : register(s3);
+Texture2D<float4> t3 : register(t3);
+// 0xE5BFCF53 radial blend source.
+#define TWD_RADIAL_T t3
+#define TWD_RADIAL_S s3
+#elif _70170639
+// 0x70170639 radial blend source.
+#define TWD_RADIAL_T t1
+#define TWD_RADIAL_S s1
 #endif
 #if _1AF00D20
 SamplerState s3 : register(s3);
@@ -101,7 +133,7 @@ Texture2D<float4> t3 : register(t3);
 #define DOF_B_S s1
 #define DOF_SCENE t3
 #define DOF_SCENE_S s3
-#elif _71E80209 || _2A9397C5 || _0A252228
+#elif _71E80209 || _2A9397C5 || _0A252228 || _E5BFCF53
 #define DOF_A t1
 #define DOF_A_S s1
 #define DOF_B t0
@@ -120,7 +152,7 @@ float3 TwdCurve3(float3 c, float3 knee, float4x3 lo, float4x3 up)
   return num / den;
 }
 
-#if _B4511668 || _0855D3C9 || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228
+#if _B4511668 || _0855D3C9 || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228 || _F29AB300 || _70170639 || _E5BFCF53
 // Scalar rows from a cb vector (the vanilla tonemap constants [5] / [6] broadcast to all channels).
 float4x3 TwdBroadcastRows(float4 k)
 {
@@ -196,9 +228,48 @@ float3 TwdVignette(float3 c, float2 uv, float4 k16, float4 k39)
   return e * tint + c;
 }
 
-#if _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228
-// DOF constants: cb0 for the ANF hashes, cb1 for 0x0A252228.
-#if _0A252228
+// Vignette of 0x70170639 / 0xE5BFCF53 (TM_CB = cb1). The radial blend factor f (cb1[18]) is computed in the dump's order, between the falloff's dp2 and its log.
+#if _70170639 || _E5BFCF53
+float3 TwdVignetteRadial(float3 c, float2 uv, out float f)
+{
+  float3 tint = TM_CB[16].xyz * dot(c, float3(0.3, 0.59, 0.11)) - c;
+  float2 q = uv * 2.0 - 1.0;
+  float d2 = dot(q, q);
+  float h = d2 * 0.5;
+  f = saturate((sqrt(d2) - TM_CB[18].x) * TM_CB[18].y) * TM_CB[18].z;
+  float e = exp2(log2(h) * TM_CB[39].z);
+  e = min(e, 1.0);
+  e = e * TM_CB[39].y + TM_CB[39].x;
+  e = e * TM_CB[16].w;
+  return e * tint + c;
+}
+
+// Radial blend toward t (sampled by the caller): f * (t * cb0[7].z - c) + c.
+float3 TwdRadialBlend(float3 c, float f, float3 t)
+{
+  return f * (t * cb0[7].z - c) + c;
+}
+#endif
+
+#if _F29AB300
+// Levels after the vignette: saturate(c * cb1[10].x + cb1[10].y), then exp2(log2(x) * cb1[10].z).
+float3 TwdLevels(float3 c)
+{
+  return exp2(log2(saturate(c * TM_CB[10].x + TM_CB[10].y)) * TM_CB[10].z);
+}
+
+// HDR levels: x = max(c * a + b, 0); x <= 1 ? x^g : 1 + g * (x - 1).
+float3 TwdLevelsHDR(float3 c)
+{
+  float3 x = max(c * TM_CB[10].x + TM_CB[10].y, 0.0);
+  float g = TM_CB[10].z;
+  return x <= 1.0 ? exp2(log2(x) * g) : 1.0 + g * (x - 1.0);
+}
+#endif
+
+#if _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228 || _E5BFCF53
+// DOF constants: cb0 for the ANF hashes, cb1 for 0x0A252228 and 0xE5BFCF53.
+#if _0A252228 || _E5BFCF53
 #define DOF_CB cb1
 #else
 #define DOF_CB cb0
@@ -360,10 +431,12 @@ void main(
   float4 v2 : TEXCOORD2,
   float3 v3 : TEXCOORD7,
   float4 v4 : SV_Position0,
-#elif _71E80209 || _1AF00D20 || _2A9397C5
+#elif _71E80209 || _1AF00D20 || _2A9397C5 || _E5BFCF53
   float4 v1 : TEXCOORD1,
   float4 v2 : TEXCOORD2,
   float4 v3 : SV_Position0,
+#elif _70170639
+  float4 v1 : SV_Position0,
 #elif !TWD_NO_GRADE
   float2 v0zw : TEXCOORD3,
   float3 v1 : TEXCOORD7,
@@ -376,7 +449,7 @@ void main(
   float3 sdrColor;
   float3 color;
 
-#if _71E80209 || _1AF00D20 || _2A9397C5
+#if _71E80209 || _1AF00D20 || _2A9397C5 || _E5BFCF53
   // Depth of field composite, then the same tonemap as 0x0855D3C9.
   float3 r0 = TwdDOFComposite(v0.xy);
 #elif TWD_NO_GRADE
@@ -422,16 +495,25 @@ void main(
   // Vignette only: no white clamp and no curve, so the HDR colour is the same as the SDR one.
   sdrColor = TwdVignette(r0, v0.xy, TM_CB[16], TM_CB[39]);
   color = sdrColor;
-#elif _B4511668 || _0855D3C9 || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228
-  // Tonemap: white clamp, per-hash curve (gain/offset for 0x2A9397C5), vignette. Constants in TM_CB (cb1 or cb0).
+#elif _B4511668 || _F29AB300 || _0855D3C9 || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228 || _70170639 || _E5BFCF53
+  // Tonemap: white clamp, per-hash curve (gain/offset for 0x2A9397C5), vignette (+ radial blend for 0x70170639 / 0xE5BFCF53, levels for 0xF29AB300). Constants in TM_CB (cb1 or cb0).
   float3 clipW = TwdClipW();
+#if _70170639 || _E5BFCF53
+  float radialF;
+  sdrColor = TwdVignetteRadial(TwdGrade(min(r0, clipW)), v0.xy, radialF);
+  sdrColor = TwdRadialBlend(sdrColor, radialF, TWD_RADIAL_T.Sample(TWD_RADIAL_S, v0.xy).xyz);
+#else
   sdrColor = TwdVignette(TwdGrade(min(r0, clipW)), v0.xy, TM_CB[16], TM_CB[39]);
+#endif
+#if _F29AB300
+  sdrColor = TwdLevels(sdrColor);
+#endif
   color = sdrColor;
 #if TONEMAP_TYPE >= 1
   if (TwdUseHDRPath()) // HDR: UpgradeToneMap structure, no white clamp, scaled to the grade's white
   {
-#if _B4511668 || _0855D3C9
-    // Seasons 1/2 keep their original HDR path (clip 1, no normalisation); A New Frontier hashes are normalised to their clip point
+#if _B4511668 || _0855D3C9 || _F29AB300
+    // Seasons 1/2 and 0xF29AB300 keep their original HDR path (clip 1, no normalisation); A New Frontier hashes are normalised to their clip point
     float3 x = max(r0, 0.0);
     float3 neutral = TwdCompressMaxChannel(x);
     float3 graded = TwdGrade(neutral);
@@ -445,7 +527,16 @@ void main(
 #endif
     float hs = saturate(LumaSettings.GameSettings.VanillaHueRestore);
     hdrGraded = RestoreHueAndChrominance(hdrGraded, graded, 0.75 * hs, hs);
+#if _70170639 || _E5BFCF53
+    float radialH;
+    color = TwdVignetteRadial(hdrGraded, v0.xy, radialH);
+    color = TwdRadialBlend(color, radialH, TWD_RADIAL_T.Sample(TWD_RADIAL_S, v0.xy).xyz);
+#else
     color = TwdVignette(hdrGraded, v0.xy, TM_CB[16], TM_CB[39]);
+#endif
+#if _F29AB300
+    color = TwdLevelsHDR(color);
+#endif
   }
 #endif
 #elif _588F0A7D
@@ -473,7 +564,7 @@ void main(
   // Vanilla alpha, from the vanilla colour.
   float alpha = sqrt(dot(sdrColor, float3(0.3, 0.59, 0.11)));
 
-#if TONEMAP_TYPE >= 1 && !(_B4511668 || _0855D3C9 || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228)
+#if TONEMAP_TYPE >= 1 && !(_B4511668 || _0855D3C9 || _588F0A7D || _71E80209 || _1AF00D20 || _2A9397C5 || _0A252228 || _F29AB300 || _70170639 || _E5BFCF53)
   if (TwdUseHDRPath()) // HDR (the tonemap hashes above restore hue in their own HDR path)
   {
     float3 hdrLin = color;
