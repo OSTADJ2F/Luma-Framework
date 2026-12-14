@@ -83,4 +83,16 @@ namespace BatmanEmissiveAuto
       const double boost = ScaleHighlightToDisplay(reference_scale, peak_nits, white_nits, strength) / reference_neon_scale;
       return float(std::clamp(boost, min_boost, max_boost));
    }
+   // The Moon & Sky Highlights for a display with "peak_nits" peak and "white_nits" paper white: the reference 4 paper whites (on the reference display) scaled to this display
+   inline float AutoSkyHighlightBoost(double peak_nits, double white_nits, double strength)
+   {
+      const double boost = ScaleHighlightToDisplay(4.0, peak_nits, white_nits, strength);
+      return float(std::clamp(boost, 1.0, 8.0));
+   }
+   // The FX Highlights for a display with "peak_nits" peak and "white_nits" paper white: the reference 3 paper whites (on the reference display) scaled to this display
+   inline float AutoFXHighlightBoost(double peak_nits, double white_nits, double strength)
+   {
+      const double boost = ScaleHighlightToDisplay(3.0, peak_nits, white_nits, strength);
+      return float(std::clamp(boost, 1.0, 8.0));
+   }
 } // namespace BatmanEmissiveAuto

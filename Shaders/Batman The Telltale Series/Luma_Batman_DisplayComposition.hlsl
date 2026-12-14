@@ -41,8 +41,11 @@ float4 main(float4 pos : SV_Position) : SV_Target0
 	float peak = LumaSettings.PeakWhiteNits / whiteNits;
 	float anchor = min(1.0, 0.8 * peak);
 	float strength = max(LumaSettings.GameSettings.HighlightsRolloffStrength, 0.6); // Below ~0.65 the curve slightly overshoots the peak (0.6: +1%) and stops being monotonic; 0.5 overshoots by 5%
-	// Per channel rolloff: very bright colors desaturate toward white near the display peak, like the vanilla per channel curve.
-	c = Tonemap::CInfinityRollOff::Apply(c, (float3)peak, (float3)anchor, strength);
+	// 1 = per channel (very bright colors desaturate toward white near the peak, like the vanilla per channel curve), 0 = max channel (keeps hue and saturation).
+	if (LumaSettings.GameSettings.HighlightsRolloffMode == 1)
+		c = Tonemap::CInfinityRollOff::Apply(c, (float3)peak, (float3)anchor, strength);
+	else
+		c = Tonemap::CInfinityRollOff::MaxChannel(c, peak, anchor, strength);
 
 	c = max(c, 0.0) * whiteNits;
 	// Linear_to_PQ expects nits / HDR10_MaxWhiteNits (0-1 maps to 0-10000 nits).

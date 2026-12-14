@@ -20,13 +20,16 @@ namespace CB
 		float SDRTonemap; // 0/1 (SDR only): soft per channel rolloff to SDR white instead of the game's hard clip
 		float BloomStrength; // 0-2, 1 = vanilla bloom intensity
 		uint BloomWideBlur; // 0/1: wider 9 tap gaussian bloom blur instead of the game's 5 tap one
+		uint HighlightsRolloffMode; // 0 = max channel (keeps hue), 1 = per channel (vanilla-like whitening, default)
+		float SkyHighlightBoost; // 1-8 (HDR): peak (paper whites) the brightest sky texels (the moon) are expanded to by the sky backdrop shader, 1 = vanilla
+		float FXHighlightBoost; // 1-8 (HDR): peak (paper whites) the brightest particle/FX texels (fire, sparks, glows) are expanded to by the FX recipe, 1 = vanilla
 		float EmissiveBoost; // 1-4 (HDR): brightness multiplier for glowing materials (the game's per material bloom glow mask), 1 = vanilla
 	};
 	
 	// Define the game specific cbuffer (instance/pass) data here
 	struct LumaGameData
 	{
-		float Dummy; // hlsl doesn't support empty structs
+		float SkyExpand; // 1 = this sky backdrop draw is part of the scene (before the bloom prefilter), 0 = after it (menu backdrops in the UI phase)
 	};
 }
 

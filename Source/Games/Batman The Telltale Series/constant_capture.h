@@ -42,18 +42,6 @@ namespace ConstantCapture
    inline uint32_t g_cb_static_bound_frame = 0;
    inline uint32_t g_map_write_only_frame = 0;
    inline uint32_t g_map_discard_frame = 0;
-   // XeGTAO (see "xegtao.h"): AO constant rewrites this frame / last frame (counted at the unmap, under g_shadows_mutex)
-   inline uint32_t g_cb_rewrites_frame = 0;
-   inline uint32_t g_cb_rewrites_last_frame = 0;
-   // XeGTAO output size, and whether the lit scene should read it (enabled and produced at least once): set from the render thread once per frame
-   inline std::atomic<bool> g_xegtao_rewrite_enabled = false;
-   inline std::atomic<uint32_t> g_xegtao_output_width = 0;
-   inline std::atomic<uint32_t> g_xegtao_output_height = 0;
-   // The latest scene view constants with rows 5..7 (see "xegtao.h" ComputeView): row5, row6, row7 as 12 floats. Set by the scene draws, while wanted.
-   inline float g_view_rows[12] = {};
-   inline bool g_view_rows_valid = false;
-   // Whether the scene draws should capture "g_view_rows": set from the render thread once per frame, cleared once XeGTAO has used them
-   inline bool g_view_rows_wanted = true;
    // Set by the bloom prefilter draw: the draws after it are not scene draws
    inline bool g_bloom_prefilter_seen = false;
    inline uint32_t g_frame = 0;
@@ -233,45 +221,6 @@ namespace ConstantCapture
       *data = shadow.staging.data();
    }
 
-   // XeGTAO (see "xegtao.h"): the lit scene's AO texel mapping. The game maps screen position to its AO texture with two rows of the
-   // constants: R = (1/W, 1/H, 1/W, -1/H) and R+1 = (W/2, H/2, -1, -1), for the output size W,H (the game's AO is half size). Once our
-   // full resolution AO replaces it, R+1.xy becomes (W, H). Works on the bytes about to be uploaded (the staging copy), 16 byte aligned rows.
-   // Called under g_shadows_mutex. Returns the number of rows rewritten.
-   inline uint32_t RewriteXeGTAOConstants(uint8_t* data, size_t size)
-   {
-      if (!g_xegtao_rewrite_enabled.load())
-         return 0;
-      const uint32_t width = g_xegtao_output_width.load();
-      const uint32_t height = g_xegtao_output_height.load();
-      if (width == 0 || height == 0 || !data)
-         return 0;
-      const float w = float(width);
-      const float h = float(height);
-      const float expected_r[4] = {1.f / w, 1.f / h, 1.f / w, -1.f / h};
-      const float expected_r1[4] = {w / 2.f, h / 2.f, -1.f, -1.f};
-      auto near_equal = [](float value, float expected) { return std::fabs(value - expected) <= 1e-6f * std::fabs(expected); };
-      uint32_t rewrites = 0;
-      for (size_t offset = 0; offset + 32 <= size; offset += 16)
-      {
-         float r[4];
-         float r1[4];
-         std::memcpy(r, data + offset, 16);
-         std::memcpy(r1, data + offset + 16, 16);
-         bool match = true;
-         for (int i = 0; i < 4 && match; i++)
-            match = near_equal(r[i], expected_r[i]);
-         for (int i = 0; i < 4 && match; i++)
-            match = near_equal(r1[i], expected_r1[i]);
-         if (!match)
-            continue;
-         const float new_xy[2] = {w, h};
-         std::memcpy(data + offset + 16, new_xy, sizeof(new_xy));
-         rewrites++;
-         offset += 16; // The pair is done
-      }
-      return rewrites;
-   }
-
    // The "unmap_buffer_region" event, before the game's Unmap: the staging copy goes to the real mapping and to the shadow.
    inline void OnUnmapBufferRegion(reshade::api::device* /*device*/, reshade::api::resource resource)
    {
@@ -281,8 +230,6 @@ namespace ConstantCapture
       if (it == g_shadows.end() || !it->second.mapped)
          return;
       Shadow& shadow = it->second;
-      // XeGTAO: the AO texel mapping rows of the upload (see "RewriteXeGTAOConstants()"); the rewritten bytes go to the GPU and the shadow
-      g_cb_rewrites_frame += RewriteXeGTAOConstants(shadow.staging.data(), shadow.mapped_length);
       std::memcpy(std::exchange(shadow.mapped, nullptr), shadow.staging.data(), shadow.mapped_length);
       std::memcpy(shadow.bytes.data() + shadow.mapped_offset, shadow.staging.data(), shadow.mapped_length);
       if (shadow.mapped_offset == 0 && shadow.mapped_length == shadow.bytes.size())
@@ -321,56 +268,11 @@ namespace ConstantCapture
       return seed ^ (value + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2));
    }
 
-   // Called for every draw and dispatch ("OnDrawOrDispatch()"), before anything else there. Captures the view constants (rows 5..7 of the vertex
-   // constant buffer 0) of the draws with a depth-stencil view bound that come before the bloom prefilter, while "g_view_rows_wanted". Changes no state.
-   inline void OnDrawOrDispatch(ID3D11DeviceContext* native_device_context, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes)
+   // Called for every draw and dispatch ("OnDrawOrDispatch()"), before anything else there. Sets "g_bloom_prefilter_seen" when the bloom prefilter draws.
+   inline void OnDrawOrDispatch(const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes)
    {
-      if (!native_device_context)
-         return;
       if (original_shader_hashes.Contains(kBloomPrefilterPixelShader, reshade::api::shader_stage::pixel))
-      {
          g_bloom_prefilter_seen = true;
-         return;
-      }
-      if (g_bloom_prefilter_seen || (stages & reshade::api::shader_stage::vertex) == 0 || !g_view_rows_wanted)
-         return;
-
-      ComPtr<ID3D11DepthStencilView> dsv;
-      native_device_context->OMGetRenderTargets(0, nullptr, dsv.put());
-      if (!dsv)
-         return;
-
-      ComPtr<ID3D11DeviceContext1> context_1;
-      if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context_1.put()))))
-         return;
-
-      // The vertex constant buffer 0 (the reference is released below)
-      ID3D11Buffer* buffer = nullptr;
-      UINT first_constant = 0;
-      UINT num_constants = 0;
-      context_1->VSGetConstantBuffers1(0, 1, &buffer, &first_constant, &num_constants);
-      if (!buffer)
-         return;
-
-      {
-         const std::lock_guard lock(g_shadows_mutex);
-         DrainDestroyedShadows();
-         const auto shadow_it = g_shadows.find(uint64_t(uintptr_t(buffer)));
-         if (shadow_it != g_shadows.end() && shadow_it->second.valid)
-         {
-            const std::vector<uint8_t>& bytes = shadow_it->second.bytes;
-            const size_t begin = (std::min)(size_t(first_constant) * 16, bytes.size());
-            const size_t end = (std::min)(begin + size_t(num_constants) * 16, bytes.size());
-            // XeGTAO: the view constants of this draw (rows 5..7 of its bound range), the latest valid ones are kept (see "xegtao.h")
-            if (end - begin >= 8 * 16)
-            {
-               std::memcpy(g_view_rows, bytes.data() + begin + 5 * 16, sizeof(g_view_rows));
-               g_view_rows_valid = true;
-            }
-         }
-      }
-
-      buffer->Release();
    }
 
    // The previous frame's rows of a draw (see "RecordDraw()"): per vertex slot, the range of "bytes" that holds them
@@ -627,8 +529,6 @@ namespace ConstantCapture
       g_map_write_only_frame = 0;
       g_map_discard_last_frame = g_map_discard_frame;
       g_map_discard_frame = 0;
-      g_cb_rewrites_last_frame = g_cb_rewrites_frame;
-      g_cb_rewrites_frame = 0;
       g_cb_static_bound_last_frame = g_cb_static_bound_frame;
       g_cb_static_bound_frame = 0;
       for (UINT i = 0; i < kVertexSlots; i++)
