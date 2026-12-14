@@ -9,5 +9,6 @@
     <ClInclude Include="dxbc.h" />
     <ClInclude Include="motion_vector_patch.h" />
     <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="xegtao.h" />
   </ItemGroup>
 </Project>

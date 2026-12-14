@@ -603,6 +603,7 @@
     <ClInclude Include="dxbc.h" />
     <ClInclude Include="motion_vector_patch.h" />
     <ClInclude Include="motion_vectors.h" />
+    <ClInclude Include="xegtao.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />

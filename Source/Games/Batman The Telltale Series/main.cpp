@@ -24,6 +24,7 @@
 #include "..\..\Core\core.hpp"
 #include "constant_capture.h"
 #include "motion_vectors.h"
+#include "xegtao.h"
 #include <mutex>
 #include <unordered_map>
 
@@ -84,7 +85,24 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
 
    // Motion vectors stage b2: the patched scene draws and their motion vector target (see "motion_vectors.h")
    BatmanMotionVectors::State batman_mv;
+
+   // XeGTAO (see "xegtao.h"): the full resolution AO replacing the game's AO chain
+   BatmanXeGTAO::State xegtao;
 };
+
+// XeGTAO settings (mod local, saved in ReShade.ini). The toggle is also the "ao.xegtao" dev toggle. The quality picks one of the main pass variants.
+bool g_xegtao_enabled = true;
+int g_xegtao_quality = 2;
+float g_xegtao_strength = 1.f;
+constexpr int default_xegtao_quality = 2;
+constexpr float default_xegtao_strength = 1.f;
+// Dev int "ao.debug_view" (DEVELOPMENT builds, the shader's DebugViewRT: 0 off, 1 depth, 2 normals). Not saved.
+int g_xegtao_debug_view = 0;
+// XeGTAO counters (MCP): the last finished frame's values
+uint32_t g_xegtao_runs_frame = 0, g_xegtao_runs_last_frame = 0;
+uint32_t g_xegtao_cancelled_frame = 0, g_xegtao_cancelled_last_frame = 0;
+uint32_t g_xegtao_swaps_frame = 0, g_xegtao_swaps_last_frame = 0;
+uint32_t g_xegtao_fail_frame = 0, g_xegtao_fail_last_frame = 0; // runs that failed (each reason is logged once, see "xegtao.h")
 
 // HDR10 output: the float scene, read by the display composition (its HLSL hardcodes t64, see "Luma_Batman_DisplayComposition.hlsl").
 // A slot the game and the core's composition don't use, so the binding from the frame's last swapchain draw lasts until "Present()".
@@ -167,6 +185,153 @@ void OnDestroyPipelineMotionVectors(reshade::api::device* device, reshade::api::
    BatmanMotionVectors::OnDestroyPipelineInputLayout(static_cast<BatmanTheTelltaleSeriesGameDeviceData*>(device_data->game)->batman_mv, pipeline);
 }
 
+// XeGTAO: the game's AO chain (these pixel shaders, in frame order, all before the lit scene) is replaced by one XeGTAO run at its first draw,
+// which writes the full resolution output. Every draw of the chain is then cancelled this frame. If the run fails, the chain runs as the game has it.
+constexpr uint32_t kXeGTAOChainPixelShaders[] = {0x313E3495, 0x7779334E, 0xDB98E602, 0x1AD1137A, 0xC2F42A51, 0xAEC16EDD, 0x599DE4AE};
+constexpr uint32_t kXeGTAOFinalBlurPixelShader = 0x599DE4AE; // Its RT0 is the game's final AO texture
+
+// Runs XeGTAO on the scene depth (of this frame's scene draws) and the view constants. False, with nothing changed for the game, if it can't run.
+bool RunXeGTAO(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data)
+{
+   BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
+   auto& xegtao = game_device_data.xegtao;
+   const UINT width = UINT(device_data.output_resolution.x + 0.5f);
+   const UINT height = UINT(device_data.output_resolution.y + 0.5f);
+   if (!game_device_data.scene_depth_resource)
+   {
+      BatmanXeGTAO::Fail("no scene depth this frame (the scene DSV of this frame's scene draws is null)");
+      return false;
+   }
+   ComPtr<ID3D11Texture2D> depth_texture;
+   if (FAILED(game_device_data.scene_depth_resource->QueryInterface(IID_PPV_ARGS(depth_texture.put()))) || !depth_texture)
+   {
+      BatmanXeGTAO::Fail("scene depth is not a Texture2D");
+      return false;
+   }
+   D3D11_TEXTURE2D_DESC depth_desc = {};
+   depth_texture->GetDesc(&depth_desc);
+   if (depth_desc.Width != width || depth_desc.Height != height || depth_desc.SampleDesc.Count != 1)
+   {
+      BatmanXeGTAO::Fail(std::format("scene depth {}x{} (format {}, samples {}) does not match the output {}x{}", depth_desc.Width, depth_desc.Height, int(depth_desc.Format), depth_desc.SampleDesc.Count, width, height));
+      return false;
+   }
+
+   // The view constants: the latest valid of this frame (see "constant_capture.h"), else the last valid one
+   float depth_a = 0.f, depth_b = 0.f, tan_x = 0.f, tan_y = 0.f;
+   if (ConstantCapture::g_view_rows_valid && BatmanXeGTAO::ComputeView(ConstantCapture::g_view_rows, depth_a, depth_b, tan_x, tan_y))
+   {
+      xegtao.has_view = true;
+      xegtao.view_depth_a = depth_a;
+      xegtao.view_depth_b = depth_b;
+      xegtao.view_tan_x = tan_x;
+      xegtao.view_tan_y = tan_y;
+   }
+   if (!xegtao.has_view)
+   {
+      BatmanXeGTAO::Fail(std::format("no valid view constants yet (view rows valid: {})", ConstantCapture::g_view_rows_valid));
+      return false;
+   }
+
+   BatmanXeGTAO::Constants constants;
+   constants.viewport_size[0] = width;
+   constants.viewport_size[1] = height;
+   constants.viewport_pixel_size[0] = 1.f / float(width);
+   constants.viewport_pixel_size[1] = 1.f / float(height);
+   constants.depth_a = xegtao.view_depth_a;
+   constants.depth_b = xegtao.view_depth_b;
+   constants.camera_tan_half_fov[0] = xegtao.view_tan_x;
+   constants.camera_tan_half_fov[1] = xegtao.view_tan_y;
+   constants.ndc_to_view_mul[0] = 2.f * xegtao.view_tan_x;
+   constants.ndc_to_view_mul[1] = -2.f * xegtao.view_tan_y;
+   constants.ndc_to_view_add[0] = -xegtao.view_tan_x;
+   constants.ndc_to_view_add[1] = xegtao.view_tan_y;
+   constants.ao_strength = g_xegtao_strength;
+   constants.final_value_power = 1.f;
+   constants.radius_override = 0.f;
+#if DEVELOPMENT
+   constants.debug_view = float(g_xegtao_debug_view);
+#endif
+   constants.frame_index = cb_luma_global_settings.FrameIndex;
+
+   if (!BatmanXeGTAO::Run(native_device, native_device_context, device_data, xegtao, game_device_data.scene_depth_resource.get(), width, height, uint32_t(g_xegtao_quality), constants))
+      return false;
+
+   // The lit scene's AO texel mapping rows follow the output size from now on (see "ConstantCapture::RewriteXeGTAOConstants()")
+   ConstantCapture::g_xegtao_output_width.store(width);
+   ConstantCapture::g_xegtao_output_height.store(height);
+   g_xegtao_runs_frame++;
+   return true;
+}
+
+// The game's AO chain: runs XeGTAO at its first draw of the frame. Returns true if this draw is cancelled (XeGTAO produced this frame's AO).
+bool TryXeGTAOChain(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes)
+{
+   if (!g_xegtao_enabled)
+      return false;
+   bool in_chain = false;
+   for (const uint32_t hash : kXeGTAOChainPixelShaders)
+   {
+      if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+      {
+         in_chain = true;
+         break;
+      }
+   }
+   if (!in_chain)
+      return false;
+
+   auto& xegtao = game_device_data.xegtao;
+   if (original_shader_hashes.Contains(kXeGTAOFinalBlurPixelShader, reshade::api::shader_stage::pixel))
+   {
+      // The game's final AO texture: the lit scene's AO reads are swapped to ours (see "SwapGameAOSRVs()")
+      ComPtr<ID3D11RenderTargetView> rtv;
+      native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
+      xegtao.game_ao_resource.reset();
+      if (rtv)
+         rtv->GetResource(xegtao.game_ao_resource.put());
+   }
+
+   if (!xegtao.chain_ran)
+   {
+      xegtao.chain_ran = true;
+      xegtao.chain_ok = RunXeGTAO(native_device, native_device_context, device_data, game_device_data);
+      if (!xegtao.chain_ok)
+         g_xegtao_fail_frame++;
+   }
+   if (!xegtao.chain_ok)
+      return false;
+   g_xegtao_cancelled_frame++;
+   return true;
+}
+
+// The lit scene's reads of the game's final AO texture go to XeGTAO's output (bound as the SRV of the same slot), for the draws before the bloom prefilter.
+// Off, or no XeGTAO output yet, or this frame's chain ran the game's own AO: nothing changes.
+void SwapGameAOSRVs(ID3D11DeviceContext* native_device_context, BatmanTheTelltaleSeriesGameDeviceData& game_device_data)
+{
+   auto& xegtao = game_device_data.xegtao;
+   if (!g_xegtao_enabled || !xegtao.produced || !xegtao.output_srv || !xegtao.game_ao_resource)
+      return;
+   if (xegtao.chain_ran && !xegtao.chain_ok)
+      return;
+   ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   native_device_context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, srvs);
+   ID3D11Resource* const game_ao = xegtao.game_ao_resource.get();
+   ID3D11ShaderResourceView* const our_srv = xegtao.output_srv.get();
+   for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+   {
+      if (!srvs[i])
+         continue;
+      ComPtr<ID3D11Resource> resource;
+      srvs[i]->GetResource(resource.put());
+      if (resource.get() == game_ao)
+      {
+         native_device_context->PSSetShaderResources(i, 1, &our_srv);
+         g_xegtao_swaps_frame++;
+      }
+      srvs[i]->Release();
+   }
+}
+
 class BatmanTheTelltaleSeries final : public Game // Go view "Source/Core/includes/game.h" for all the overridable virtual functions
 {
    // Optional helper to hide ugly casts
@@ -196,9 +361,21 @@ public:
       Mcp::RegisterToggles({{"mv.enable", &BatmanMotionVectors::g_enable}, {"mv.fill", &BatmanMotionVectors::g_fill_enable}});
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
+      // XeGTAO (see "xegtao.h"): the toggle is the setting, the debug view feeds the shader's DebugViewRT
+      Mcp::RegisterToggles({{"ao.xegtao", &g_xegtao_enabled}});
+      Mcp::RegisterInts({{"ao.debug_view", &g_xegtao_debug_view, 0, 2}});
+      Mcp::RegisterCounters({{"ao.xegtao_runs", &g_xegtao_runs_last_frame}, {"ao.cancelled", &g_xegtao_cancelled_last_frame}, {"ao.srv_swaps", &g_xegtao_swaps_last_frame}, {"ao.cb_rewrites", &ConstantCapture::g_cb_rewrites_last_frame}, {"ao.xegtao_fail", &g_xegtao_fail_last_frame}});
+      Mcp::RegisterTextures({{"batman.xegtao", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).xegtao.output_texture.get(); }}});
 #endif
       // The fill of the sentinel pixels before DLSS (see "Luma_Batman_MVFill.hlsl" and "BatmanMotionVectors::Fill()")
       native_shaders_definitions.emplace(BatmanMotionVectors::kFillShaderName, ShaderDefinition{"Luma_Batman_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
+      // XeGTAO: the prefilter, the main pass (one variant per quality), and the two denoise passes (the intermediate and the final, see "xegtao.h")
+      native_shaders_definitions.emplace(CompileTimeStringHash(BatmanXeGTAO::kPrefilterName), ShaderDefinition{"Luma_Batman_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "prefilter_depths16x16_cs"});
+      const char* const quality_values[4] = {"0", "1", "2", "3"};
+      for (uint32_t quality = 0; quality < 4; quality++)
+         native_shaders_definitions.emplace(CompileTimeStringHash(BatmanXeGTAO::kMainNames[quality]), ShaderDefinition{"Luma_Batman_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "main_pass_cs", {{"XE_GTAO_QUALITY", quality_values[quality]}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash(BatmanXeGTAO::kDenoiseFA0Name), ShaderDefinition{"Luma_Batman_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "0"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash(BatmanXeGTAO::kDenoiseFA1Name), ShaderDefinition{"Luma_Batman_XeGTAO", reshade::api::pipeline_subobject_type::compute_shader, nullptr, "denoise_pass_cs", {{"XE_GTAO_FINAL_APPLY", "1"}}});
       // Motion vectors: the constant buffer shadows (see "constant_capture.h") and the input layouts' elements (see "motion_vectors.h"), in all builds.
       // Registered once (ReShade can init the addon more than once)
       static bool motion_vectors_registered = false;
@@ -508,6 +685,14 @@ public:
    {
       // Motion vectors stage a: records the scene draws' vertex constants (reads only, see "constant_capture.h")
       ConstantCapture::OnDrawOrDispatch(native_device_context, stages, original_shader_hashes);
+      // XeGTAO: the game's AO texture reads of the lit scene go to our output (before the motion vector draw below), and the AO chain is replaced
+      // Only before the post process: 0x1AD1137A is also the depth of field's downsample after the bloom prefilter
+      if ((stages & reshade::api::shader_stage::all_graphics) != 0 && !ConstantCapture::g_bloom_prefilter_seen)
+      {
+         if (TryXeGTAOChain(native_device, native_device_context, device_data, GetGameDeviceData(device_data), original_shader_hashes))
+            return DrawOrDispatchOverrideType::Skip;
+         SwapGameAOSRVs(native_device_context, GetGameDeviceData(device_data));
+      }
       // Before any early return below: the skinning dispatch's previous frame copy is taken before the dispatch runs (the dispatch itself isn't changed)
       if (original_shader_hashes.Contains(0xCA3E1CA3, reshade::api::shader_stage::compute))
          CopySkinnedPreviousVertices(native_device, native_device_context, device_data);
@@ -953,6 +1138,20 @@ public:
       game_device_data.mask_composite_drawn = false;
       game_device_data.ui_scene_resource.reset();
 
+      // XeGTAO: the chain's state of this frame, the counters of the finished frame, and the lit scene's AO constant rewrite for the next frame
+      // (on only while XeGTAO is enabled and has produced an output)
+      game_device_data.xegtao.chain_ran = false;
+      game_device_data.xegtao.chain_ok = false;
+      g_xegtao_runs_last_frame = g_xegtao_runs_frame;
+      g_xegtao_runs_frame = 0;
+      g_xegtao_cancelled_last_frame = g_xegtao_cancelled_frame;
+      g_xegtao_cancelled_frame = 0;
+      g_xegtao_fail_last_frame = g_xegtao_fail_frame;
+      g_xegtao_fail_frame = 0;
+      g_xegtao_swaps_last_frame = g_xegtao_swaps_frame;
+      g_xegtao_swaps_frame = 0;
+      ConstantCapture::g_xegtao_rewrite_enabled.store(g_xegtao_enabled && game_device_data.xegtao.produced);
+
       // DLSS: this frame's sub-pixel jitter for the scene draws of the next frame (picked once per frame, only if DLSS drew this frame)
       g_dlss_jitter_x = 0.f;
       g_dlss_jitter_y = 0.f;
@@ -1024,6 +1223,12 @@ public:
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
+      reshade::get_config_value(runtime, NAME, "XeGTAO", g_xegtao_enabled);
+      float ao_quality = float(g_xegtao_quality);
+      reshade::get_config_value(runtime, NAME, "AOQuality", ao_quality);
+      g_xegtao_quality = std::clamp(int(ao_quality + 0.5f), 0, 3);
+      reshade::get_config_value(runtime, NAME, "AOStrength", g_xegtao_strength);
+      g_xegtao_strength = std::clamp(g_xegtao_strength, 0.5f, 2.f);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -1114,6 +1319,22 @@ public:
       if (DrawResetButton(cb_luma_global_settings.GameSettings.SDRTonemap, default_luma_global_game_settings.SDRTonemap, "SDRTonemap", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
+
+      // Ambient occlusion: XeGTAO at full resolution replaces the game's AO (off = the game's own AO, untouched)
+      ImGui::SeparatorText("Ambient Occlusion");
+      if (ImGui::Checkbox("XeGTAO##XeGTAO", &g_xegtao_enabled))
+         reshade::set_config_value(runtime, NAME, "XeGTAO", g_xegtao_enabled);
+      tooltip("Replaces the game's ambient occlusion with XeGTAO at full resolution. Off keeps the game's own AO. Default on.",
+         "Intel XeGTAO at the output resolution, in place of the game's AO chain and its lit scene reads. Off = the game's AO untouched. Default on.");
+      if (ImGui::SliderInt("AO Quality##AOQuality", &g_xegtao_quality, 0, 3))
+         reshade::set_config_value(runtime, NAME, "AOQuality", float(g_xegtao_quality));
+      tooltip("Quality of XeGTAO: 0 low, 1 medium, 2 high, 3 very high. Costs more GPU time at higher values. Default 2.",
+         "XeGTAO slice and step counts: 0 Low (4 slices), 1 Medium (7), 2 High (10), 3 Very High (13). Default 2.");
+      if (ImGui::SliderFloat("AO Strength##AOStrength", &g_xegtao_strength, 0.5f, 2.f, "%.2f"))
+         reshade::set_config_value(runtime, NAME, "AOStrength", g_xegtao_strength);
+      tooltip("Strength of the ambient occlusion. 1 is neutral. Default 1.",
+         "Scales the occlusion term of XeGTAO before it is applied (1 neutral). Default 1.");
+      DrawResetButton(g_xegtao_strength, default_xegtao_strength, "AOStrength", runtime);
 
       // Sharpening
       ImGui::SeparatorText("Sharpening");
