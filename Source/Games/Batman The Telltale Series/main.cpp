@@ -1043,8 +1043,11 @@ public:
                   last_pass |= ao_hash == hash;
                // The last pass draws 1 texel more each way: its scale grows with it so the texel mapping stays 1:1 (RenderUVMax below stays at the sub-rect, the guard texel replicates the last one)
                const UINT guard = last_pass ? 1u : 0u;
-               t_ao_uv_scale[0] = float(scaled_width + guard) / ao_viewports[0].Width;
-               t_ao_uv_scale[1] = float(scaled_height + guard) / ao_viewports[0].Height;
+               // The drawn size (never above the original viewport): used for both the viewport and the scale
+               const float drawn_width = (std::min)(ao_viewports[0].Width, float(scaled_width + guard));
+               const float drawn_height = (std::min)(ao_viewports[0].Height, float(scaled_height + guard));
+               t_ao_uv_scale[0] = drawn_width / ao_viewports[0].Width;
+               t_ao_uv_scale[1] = drawn_height / ao_viewports[0].Height;
                if (source_desc.Width > 0 && source_desc.Height > 0 && !reads_no_texture)
                {
                   t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, g_render_scale_x)) - 0.5f) / float(source_desc.Width);
@@ -1053,8 +1056,8 @@ public:
                for (UINT i = 0; i < ao_viewport_count; i++)
                {
                   ao_scaled_viewports[i] = ao_viewports[i];
-                  ao_scaled_viewports[i].Width = (std::min)(ao_viewports[i].Width, float(scaled_width + guard));
-                  ao_scaled_viewports[i].Height = (std::min)(ao_viewports[i].Height, float(scaled_height + guard));
+                  ao_scaled_viewports[i].Width = (std::min)(ao_viewports[i].Width, drawn_width);
+                  ao_scaled_viewports[i].Height = (std::min)(ao_viewports[i].Height, drawn_height);
                }
                ao_draw = true;
             }
