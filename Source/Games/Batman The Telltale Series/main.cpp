@@ -195,8 +195,8 @@ inline UINT RenderScaledExtent(UINT full, float scale)
 
 // The game's ambient occlusion chain (see "Shaders/Batman The Telltale Series/AO_*.hlsl"): every pass is a fullscreen pass addressing its textures by 0-1 coordinates of the
 // target, so before the upscaler it draws in the render size sub-rect and its shader scales its reads (LumaData.GameData.RenderUVScale / RenderUVMax, set per draw).
-// 0x1AD1137A is also the depth of field's downsample after the upscaler: only its draws before the upscaler are scaled. Season 2 has its own blurs (0xA98BCDD8, 0x1CB820FD).
-constexpr uint32_t kAOPixelShaders[] = {0x218F07A1, 0x313E3495, 0x7779334E, 0xDB98E602, 0x1AD1137A, 0xC2F42A51, 0xAEC16EDD, 0x599DE4AE, 0xA98BCDD8, 0x1CB820FD};
+// 0x1AD1137A (the reinterleave: copies each 640x360 layer 1:1 into its fixed tile of the 4x4 atlas) is NOT scaled: the layer's valid sub-rect stays at the tile's top left, so it stays vanilla. 0xC2F42A51 reads that atlas (no sub-rect clamp). Season 2 has its own blurs (0xA98BCDD8, 0x1CB820FD).
+constexpr uint32_t kAOPixelShaders[] = {0x218F07A1, 0x313E3495, 0x7779334E, 0xDB98E602, 0xC2F42A51, 0xAEC16EDD, 0x599DE4AE, 0xA98BCDD8, 0x1CB820FD};
 // The last pass of the chain, the vertical blur (taps along y, see the disassembly): its viewport is 1 texel bigger each way, so the lit shaders' bilinear reads at the sub-rect's edge find defined values
 constexpr uint32_t kAOLastPixelShaders[] = {0x599DE4AE, 0x1CB820FD};
 // This draw's values for the shaders above (thread local: set in "OnDrawOrDispatchBatman()", read by "UpdateLumaInstanceDataCB()" of the same draw on the same thread)
@@ -1368,6 +1368,9 @@ public:
                   t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, g_render_scale_x)) - 0.5f) / float(source_desc.Width);
                   t_ao_uv_max[1] = (float(RenderScaledExtent(source_desc.Height, g_render_scale_y)) - 0.5f) / float(source_desc.Height);
                }
+               // The hole fill reads the tiled atlas, not a screen image: a sub-rect clamp of the whole atlas would be wrong
+               if (ao_hash == 0xC2F42A51)
+                  t_ao_uv_max[0] = t_ao_uv_max[1] = kRenderUVNoClamp;
                for (UINT i = 0; i < ao_viewport_count; i++)
                {
                   ao_scaled_viewports[i] = ao_viewports[i];
@@ -1433,7 +1436,7 @@ public:
       }
       const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw);
       // An unknown pre-upscaler pass: drawn into a target that isn't the output's size, and not a pass above. At full size it would cover the sub-rect (a dev counter and a one time log)
-      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel))
+      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
       {
          const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
          if (color_desc && (color_desc->Width != UINT(device_data.output_resolution.x + 0.5f) || color_desc->Height != UINT(device_data.output_resolution.y + 0.5f)))
