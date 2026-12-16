@@ -606,6 +606,7 @@
     <ClInclude Include="emissive_auto.h" />
     <ClInclude Include="motion_vectors.h" />
     <ClInclude Include="perf_timers.h" />
+    <ClInclude Include="texture_filtering.h" />
   </ItemGroup>
   <!-- Apply feature settings after the final per-configuration properties. -->
   <Import Project="..\Luma.DXP.props" Condition="Exists('..\Luma.DXP.props')" />

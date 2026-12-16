@@ -12,5 +12,6 @@
     <ClInclude Include="emissive_auto.h" />
     <ClInclude Include="motion_vectors.h" />
     <ClInclude Include="perf_timers.h" />
+    <ClInclude Include="texture_filtering.h" />
   </ItemGroup>
 </Project>

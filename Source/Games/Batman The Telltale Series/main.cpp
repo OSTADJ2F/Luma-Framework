@@ -27,6 +27,7 @@
 #include "constant_capture.h"
 #include "motion_vectors.h"
 #include "perf_timers.h"
+#include "texture_filtering.h"
 #include "light_cap_patch.h"
 #include "emissive_auto.h"
 #include <algorithm>
@@ -55,6 +56,9 @@ struct RenderScaleStretchBuffer
 
 struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
 {
+   // The mod's sampler variants (anisotropic filtering, render scale mip bias, see "texture_filtering.h"); released with the device data
+   BatmanTexFilter::Cache tex_filter;
+
    // Guards the lazily created textures (never held across draws)
    std::mutex resources_mutex;
 
@@ -448,6 +452,7 @@ public:
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
       // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
+      Mcp::RegisterCounters({{"tex.samplers_replaced", &BatmanTexFilter::g_samplers_replaced}, {"tex.biased_draws", &BatmanTexFilter::g_biased_draws}});
       Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}, {"rs.unknown_scene_rt_draws", &g_rs_unknown_scene_rt_draws}, {"rs.ao_not_replaced", &g_rs_ao_not_replaced}, {"rs.light_grid_patched", &g_rs_light_grid_patched}});
       Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
@@ -490,9 +495,8 @@ public:
       // Customize the cbuffers indexes here. They should be between 0 and 13 ("D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1"),
       // set them to invalid values (e.g. -1) to not set them (they won't be uploaded to the GPU, and thus not usable in shaders). All their values need to be different if they are valid.
       // These will be automatically sent to the GPU for every shader pass the mod overrides.
-      // Lets the upscaler's texture mip bias reach the game's (anisotropic) material samplers (see "OnPresent()"); shadow comparisons keep theirs
-      enable_samplers_upgrade = true;
-      upgrade_comparison_samplers = false;
+      // Off: the mod applies the anisotropic filtering and the render scale's texture mip bias to the samplers itself (see "texture_filtering.h")
+      enable_samplers_upgrade = false;
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
       luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
@@ -1406,6 +1410,9 @@ public:
       t_ao_uv_max[0] = t_ao_uv_max[1] = kRenderUVNoClamp;
       const bool is_graphics_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
       const bool render_scale_pre_upscaler = g_render_scale_active && g_pre_upscaler_phase;
+      // Anisotropic filtering and the render scale's mip bias on the pixel shader samplers (the bias only before the upscaler)
+      if (is_graphics_draw && (stages & reshade::api::shader_stage::pixel) != 0 && !BatmanMotionVectors::g_creating_own_objects)
+         BatmanTexFilter::Apply(native_device, native_device_context, game_device_data.tex_filter, render_scale_pre_upscaler ? BatmanTexFilter::g_mip_bias : 0.f);
       // Render scale: the light grid builder runs with the render size constants (see "DispatchLightGridAtRenderSize()")
       if (original_draw_dispatch_func && render_scale_pre_upscaler && (stages & reshade::api::shader_stage::compute) != 0)
       {
@@ -1838,13 +1845,17 @@ public:
       device_data.render_resolution.x = float(render_width);
       device_data.render_resolution.y = float(render_height);
 
-      // Mip bias for the lower render resolution, picked up by the samplers as the game binds them
-      const float mip_lod_bias = render_scale_active ? SR::GetMipLODBias(sr_type, float(render_height), output_height) : 0.f;
-      if (device_data.texture_mip_lod_bias_offset != mip_lod_bias)
+      // Mip bias for the lower render resolution, applied by the mod to the pre-upscaler draws' samplers (see "texture_filtering.h")
+      const float mip_lod_bias = render_scale_active ? BatmanTexFilter::QuantiseBias(SR::GetMipLODBias(sr_type, float(render_height), output_height)) : 0.f;
+      if (BatmanTexFilter::g_mip_bias != mip_lod_bias)
       {
-         const std::unique_lock lock(s_mutex_samplers);
-         device_data.texture_mip_lod_bias_offset = mip_lod_bias;
+         reshade::log::message(reshade::log::level::info, std::format("Batman: texture mip bias {:.4f} -> {:.4f} (render scale {}%)", BatmanTexFilter::g_mip_bias, mip_lod_bias, g_render_scale_percent).c_str());
+         BatmanTexFilter::g_mip_bias = mip_lod_bias;
       }
+      BatmanTexFilter::g_samplers_replaced = BatmanTexFilter::g_samplers_replaced_frame;
+      BatmanTexFilter::g_samplers_replaced_frame = 0;
+      BatmanTexFilter::g_biased_draws = BatmanTexFilter::g_biased_draws_frame;
+      BatmanTexFilter::g_biased_draws_frame = 0;
 
       // Lets the shaders know SR engaged this frame (like Just Cause 3)
       cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
@@ -1920,6 +1931,8 @@ public:
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
       g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
+      reshade::get_config_value(runtime, NAME, "AnisotropicFiltering16x", BatmanTexFilter::g_anisotropic_16x);
+      BatmanTexFilter::g_anisotropic_16x = BatmanTexFilter::g_anisotropic_16x != 0 ? 1u : 0u;
       reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
    }
 
@@ -2193,6 +2206,16 @@ public:
          "Renders the scene (and its ambient occlusion) at this percentage of the output size before DLSS/FSR upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias.");
       DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
       ImGui::EndDisabled();
+
+      bool anisotropic_16x = BatmanTexFilter::g_anisotropic_16x != 0;
+      if (ImGui::Checkbox("16x Anisotropic Filtering##AnisotropicFiltering16x", &anisotropic_16x))
+      {
+         BatmanTexFilter::g_anisotropic_16x = anisotropic_16x ? 1u : 0u;
+         reshade::set_config_value(runtime, NAME, "AnisotropicFiltering16x", BatmanTexFilter::g_anisotropic_16x);
+      }
+      tooltip("Sharper textures at a slant and in the distance (ground, walls, painted ink lines). Applies to the game's repeating textures. Default on.",
+         "Forces 16x anisotropic filtering on the game's trilinear / anisotropic pixel shader samplers with WRAP or MIRROR addressing (clamped screen and environment samplers are left alone). Off keeps the game's own filter. The render scale's negative mip bias is applied either way. Default on.");
+      DrawResetButton(BatmanTexFilter::g_anisotropic_16x, BatmanTexFilter::default_anisotropic_16x, "AnisotropicFiltering16x", runtime);
 
       // Sharpening
       ImGui::SeparatorText("Sharpening");
