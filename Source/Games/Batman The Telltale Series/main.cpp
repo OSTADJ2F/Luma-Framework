@@ -172,7 +172,7 @@ bool g_fx_boost_auto = true;
 float g_rcas_sharpness = 0.f;
 constexpr float default_rcas_sharpness = 0.f;
 
-// Render scale (the "Render Scale (%)" setting, 100 = off), for DLSS / FSR only: while SR draws, everything before the upscaler (the scene, the AO chain) renders in the top left
+// Render scale (the "Render Scale" setting, 100 = off), for DLSS / FSR only: while SR draws, everything before the upscaler (the scene, the AO chain) renders in the top left
 // g_render_width x g_render_height of the output size textures, and the upscaler takes it to the output size. Decided in "OnPresent()" for the next frame.
 constexpr int min_render_scale_percent = 50;
 constexpr int default_render_scale_percent = 100;
@@ -614,18 +614,6 @@ public:
       luma_data_cbuffer_index = 12; // Needed for debugging textures and having custom per pass data (including handling the final pass properly).
       luma_ui_cbuffer_index = -1;   // Optional, see "UI_DRAW_TYPE" (this is for type 1)
 
-      // Init the game settings here, you could also load them from ini in "LoadConfigs()".
-      // These can be defined in a header shared between shaders and c++, and are sent to the GPU every time they change.
-      //
-      // It should be in "Shaders/Game/Includes/GameCBuffers.hlsl".
-      //
-      // To include it, the easiest way is adding as Forced Include within the Project Properties.
-      // C/C++ -> All Options -> Forced Include File --> "../../../Shaders/$(ProjectName)/Includes/GameCBuffers.hlsl;" (w/o quotation marks)
-      //
-      // Otherwise, manually add it to the project files and include that at the top (before anything else, as the game cb settings struct needs to be defined),
-      // or make a copy of it in c++ (making sure it's mirrored to hlsl), and define "LUMA_GAME_CB_STRUCTS" to avoid it being re-defined.
-      //
-      // Set "device_data.cb_luma_global_settings_dirty" to true if you changed values and need a re-upload to the GPU before OnPresent() (i.e. during OnDrawOrDispatch()).
       default_luma_global_game_settings.HighlightsRolloffStrength = cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = 1.f;
       default_luma_global_game_settings.HighlightsRolloffMode = cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
       default_luma_global_game_settings.VanillaHueRestore = cb_luma_global_settings.GameSettings.VanillaHueRestore = 1.f;
@@ -1881,12 +1869,12 @@ public:
 
       return DrawOrDispatchOverrideType::None;
    }
-   // The Emissive Boost the shaders use: the user's, or with Auto the one for this display's peak and paper white (the brighter of the scene and UI whites, as the display rolloff)
+   // The Emissive Boost the shaders use: the user's, or with Auto the one for this display's peak and scene paper white
    float GetAppliedEmissiveBoost()
    {
       if (!g_emissive_boost_auto)
          return g_emissive_boost_user;
-      const double white_nits = (std::max)(double(cb_luma_global_settings.ScenePaperWhite), double(cb_luma_global_settings.UIPaperWhite));
+      const double white_nits = double(cb_luma_global_settings.ScenePaperWhite); // Scene white only: UI brightness must not change material boosts
       const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
       return BatmanEmissiveAuto::AutoEmissiveBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
    }
@@ -1896,7 +1884,7 @@ public:
    {
       if (!g_sky_boost_auto)
          return g_sky_boost_user;
-      const double white_nits = (std::max)(double(cb_luma_global_settings.ScenePaperWhite), double(cb_luma_global_settings.UIPaperWhite));
+      const double white_nits = double(cb_luma_global_settings.ScenePaperWhite); // Scene white only: UI brightness must not change material boosts
       const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
       return BatmanEmissiveAuto::AutoSkyHighlightBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
    }
@@ -1906,7 +1894,7 @@ public:
    {
       if (!g_fx_boost_auto)
          return g_fx_boost_user;
-      const double white_nits = (std::max)(double(cb_luma_global_settings.ScenePaperWhite), double(cb_luma_global_settings.UIPaperWhite));
+      const double white_nits = double(cb_luma_global_settings.ScenePaperWhite); // Scene white only: UI brightness must not change material boosts
       const double strength = (std::max)(double(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength), 0.6);
       return BatmanEmissiveAuto::AutoFXHighlightBoost(cb_luma_global_settings.ScenePeakWhite, white_nits, strength);
    }
@@ -2088,11 +2076,15 @@ public:
 
       // ReShade.ini is ready here, so load its values.
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
+      cb_luma_global_settings.GameSettings.HighlightsRolloffStrength = std::clamp(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f);
       reshade::get_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
       if (cb_luma_global_settings.GameSettings.HighlightsRolloffMode > 1) cb_luma_global_settings.GameSettings.HighlightsRolloffMode = 1;
       reshade::get_config_value(runtime, NAME, "VanillaHueRestore", cb_luma_global_settings.GameSettings.VanillaHueRestore);
+      cb_luma_global_settings.GameSettings.VanillaHueRestore = std::clamp(cb_luma_global_settings.GameSettings.VanillaHueRestore, 0.f, 1.f);
       reshade::get_config_value(runtime, NAME, "BloomHDRRange", cb_luma_global_settings.GameSettings.BloomHDRRange);
+      cb_luma_global_settings.GameSettings.BloomHDRRange = std::clamp(cb_luma_global_settings.GameSettings.BloomHDRRange, 0.f, 1.f);
       reshade::get_config_value(runtime, NAME, "BloomStrength", cb_luma_global_settings.GameSettings.BloomStrength);
+      cb_luma_global_settings.GameSettings.BloomStrength = std::clamp(cb_luma_global_settings.GameSettings.BloomStrength, 0.f, 2.f);
       reshade::get_config_value(runtime, NAME, "EmissiveBoost", g_emissive_boost_user);
       g_emissive_boost_user = std::clamp(g_emissive_boost_user, 1.f, 4.f);
       uint32_t emissive_boost_auto = 1u;
@@ -2112,9 +2104,13 @@ public:
       g_fx_boost_auto = fx_boost_auto != 0u;
       cb_luma_global_settings.GameSettings.FXHighlightBoost = GetAppliedFXHighlightBoost();
       reshade::get_config_value(runtime, NAME, "BloomWideBlur", cb_luma_global_settings.GameSettings.BloomWideBlur);
+      cb_luma_global_settings.GameSettings.BloomWideBlur = cb_luma_global_settings.GameSettings.BloomWideBlur != 0u ? 1u : 0u;
       reshade::get_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
+      cb_luma_global_settings.GameSettings.Dithering = cb_luma_global_settings.GameSettings.Dithering > 0.f ? 1.f : 0.f;
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
+      cb_luma_global_settings.GameSettings.SDRTonemap = cb_luma_global_settings.GameSettings.SDRTonemap > 0.f ? 1.f : 0.f;
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
+      g_rcas_sharpness = std::clamp(g_rcas_sharpness, 0.f, 1.f);
       reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
       g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
       reshade::get_config_value(runtime, NAME, "AnisotropicFiltering16x", BatmanTexFilter::g_anisotropic_16x);
@@ -2150,44 +2146,30 @@ public:
 
       // HDR Highlights: the boosts above SDR white
       begin_section("HDR Highlights", luma_tonemap && hdr, needs_hdr);
-      if (ImGui::SliderFloat("Vanilla Hue Restore##VanillaHueRestore", &cb_luma_global_settings.GameSettings.VanillaHueRestore, 0.f, 1.f, "%.2f"))
+      if (ImGui::SliderFloat("Vanilla Hue Restore##VanillaHueRestore", &cb_luma_global_settings.GameSettings.VanillaHueRestore, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
       {
          reshade::set_config_value(runtime, NAME, "VanillaHueRestore", cb_luma_global_settings.GameSettings.VanillaHueRestore);
          device_data.cb_luma_global_settings_dirty = true;
       }
-      tooltip("How closely bright highlights keep the colors of the original game. 1 matches the vanilla hues, 0 shows the raw HDR colors. Default 1.",
-         "Restores hue (75%) and chroma toward the vanilla SDR tonemap of the same pixel. 1 = vanilla hues, 0 = raw HDR colors. Default 1.");
+      tooltip("How closely bright highlights keep the colors of the original game. 1 matches the vanilla hues, 0 shows the raw HDR colors. Default: 1.",
+         "Restores hue (75%) and chroma toward the vanilla SDR tonemap of the same pixel. 1 = vanilla hues, 0 = raw HDR colors. Default: 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.VanillaHueRestore, default_luma_global_game_settings.VanillaHueRestore, "VanillaHueRestore", runtime))
          device_data.cb_luma_global_settings_dirty = true;
-      if (ImGui::SliderFloat("Highlight Rolloff##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f"))
+      if (ImGui::SliderFloat("Rolloff Strength##HighlightsRolloffStrength", &cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, 0.6f, 4.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
       {
          reshade::set_config_value(runtime, NAME, "HighlightsRolloffStrength", cb_luma_global_settings.GameSettings.HighlightsRolloffStrength);
          device_data.cb_luma_global_settings_dirty = true;
       }
-      tooltip("How gently the brightest highlights are eased into your display's peak brightness. Higher is softer and starts earlier, lower keeps more punch near the peak. Default 1.",
-         "Per channel C-infinity rolloff in the final HDR10 encode, anchored at 80% of the display peak (relative to paper white). Below about 0.65 it can overshoot the peak. Default 1.");
+      tooltip("How gently the brightest highlights are eased into your display's peak brightness. Higher is softer, lower keeps more punch near the peak. The curve starts rolling off at the scene paper white (or at 80% of the peak on dim displays, below about 250 nits). Default: 1.",
+         "C-infinity rolloff of the scene in BT.2020, run in the display composition before the UI is composed, in units of the scene paper white (UI brightness does not affect it). Identity below the anchor = min(1, 0.8 x peak / paper white), asymptotic to peak / paper white above it. The value is the curve's compression strength; below about 0.65 it can overshoot the peak. Default: 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffStrength, default_luma_global_game_settings.HighlightsRolloffStrength, "HighlightsRolloffStrength", runtime))
-         device_data.cb_luma_global_settings_dirty = true;
-
-      const char* highlights_rolloff_mode_items[] = {"Max Channel (keeps hue)", "Per Channel (vanilla-like)"};
-      int highlights_rolloff_mode = static_cast<int>(cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
-      if (ImGui::Combo("Rolloff Mode##HighlightsRolloffMode", &highlights_rolloff_mode, highlights_rolloff_mode_items, IM_ARRAYSIZE(highlights_rolloff_mode_items)))
-      {
-         cb_luma_global_settings.GameSettings.HighlightsRolloffMode = static_cast<uint32_t>(highlights_rolloff_mode);
-         reshade::set_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
-         device_data.cb_luma_global_settings_dirty = true;
-      }
-      tooltip("Max Channel keeps the hue and saturation of bright colors. Per Channel desaturates very bright colors toward white, like film.",
-         "Max Channel rolls off the largest RGB channel, keeping hue and saturation. Per Channel rolls off each channel on its own, desaturating very bright colors toward white like film.");
-      if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
 
-      // Bloom: SDR always matches the vanilla bloom range, so this only applies in HDR (with the Luma tonemap)
+      // Bloom: HDR Range is HDR only (SDR always uses the vanilla bloom range), Strength (and Wide Blur, in "Advanced") also work in SDR, with the Luma tonemap
       begin_section("Bloom", luma_tonemap, needs_luma_tonemap);
-      // HDR Range is HDR only: SDR always uses the vanilla bloom range
       ImGui::BeginDisabled(!hdr);
-      if (ImGui::SliderFloat("HDR Range##BloomHDRRange", &cb_luma_global_settings.GameSettings.BloomHDRRange, 0.f, 1.f, "%.2f"))
+      if (ImGui::SliderFloat("HDR Range##BloomHDRRange", &cb_luma_global_settings.GameSettings.BloomHDRRange, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
       {
          reshade::set_config_value(runtime, NAME, "BloomHDRRange", cb_luma_global_settings.GameSettings.BloomHDRRange);
          device_data.cb_luma_global_settings_dirty = true;
@@ -2195,163 +2177,118 @@ public:
       if (!hdr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("SDR always uses the vanilla bloom range");
       else
-         tooltip("0 = vanilla bloom range (bright sources clamped like the original 8 bit buffers), 1 = uncapped HDR bloom. In between, a soft shoulder.",
-            "0 = vanilla bloom range (bright sources clamped like the original 8 bit buffers), 1 = uncapped HDR bloom. In between, a soft shoulder.");
+         tooltip("0 = vanilla bloom range (bright sources clamped like the original 8 bit buffers), 1 = uncapped HDR bloom. In between, a soft shoulder. Default: 0.",
+            "Blends the bloom prefilter between the vanilla range at 0 (values clamped like the original 8 bit buffers) and uncapped float bloom at 1, through a soft shoulder. HDR only. Default: 0.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomHDRRange, default_luma_global_game_settings.BloomHDRRange, "BloomHDRRange", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
-      if (ImGui::SliderFloat("Strength##BloomStrength", &cb_luma_global_settings.GameSettings.BloomStrength, 0.f, 2.f, "%.2f"))
+      if (ImGui::SliderFloat("Strength##BloomStrength", &cb_luma_global_settings.GameSettings.BloomStrength, 0.f, 2.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
       {
          reshade::set_config_value(runtime, NAME, "BloomStrength", cb_luma_global_settings.GameSettings.BloomStrength);
          device_data.cb_luma_global_settings_dirty = true;
       }
-      tooltip("Bloom intensity. 1 = vanilla. Default 1.",
-         "Bloom intensity multiplier applied on top of the vanilla bloom result. 1 = vanilla. Default 1.");
+      tooltip("Bloom intensity. 1 = vanilla. Default: 1.",
+         "Multiplier on the bloom added to the scene in the bloom composite (vanilla bloom x Strength). Works in SDR and HDR. Default: 1.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomStrength, default_luma_global_game_settings.BloomStrength, "BloomStrength", runtime))
          device_data.cb_luma_global_settings_dirty = true;
-      bool bloom_wide_blur = cb_luma_global_settings.GameSettings.BloomWideBlur != 0;
-      if (ImGui::Checkbox("Wide Blur##BloomWideBlur", &bloom_wide_blur))
-      {
-         cb_luma_global_settings.GameSettings.BloomWideBlur = bloom_wide_blur ? 1u : 0u;
-         reshade::set_config_value(runtime, NAME, "BloomWideBlur", cb_luma_global_settings.GameSettings.BloomWideBlur);
-         device_data.cb_luma_global_settings_dirty = true;
-      }
-      tooltip("Wider, softer 9 tap gaussian glow instead of the game's 5 tap blur.",
-         "Wider, softer 9 tap gaussian glow instead of the game's 5 tap blur.");
-      if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomWideBlur, default_luma_global_game_settings.BloomWideBlur, "BloomWideBlur", runtime))
-         device_data.cb_luma_global_settings_dirty = true;
-      // Emissive Boost is HDR only, like HDR Range
-      ImGui::BeginDisabled(!hdr);
-      // With Auto on, the slider is disabled and shows the applied (automatic) value
-      float emissive_shown = g_emissive_boost_auto ? cb_luma_global_settings.GameSettings.EmissiveBoost : g_emissive_boost_user;
-      ImGui::BeginDisabled(g_emissive_boost_auto);
-      if (ImGui::SliderFloat("Emissive Boost##EmissiveBoost", &emissive_shown, 1.f, 4.f, "%.2f"))
-      {
-         g_emissive_boost_user = emissive_shown;
-         reshade::set_config_value(runtime, NAME, "EmissiveBoost", g_emissive_boost_user);
-         cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
-         device_data.cb_luma_global_settings_dirty = true;
-      }
-      ImGui::EndDisabled();
-      if (!hdr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("HDR only");
-      else
-         tooltip("Brightens glowing materials (neon, signs, lamps) using the game's per material glow mask. 1 = vanilla.",
-            "Brightens glowing materials (neon, signs, lamps) using the game's per material glow mask. 1 = vanilla.");
-      ImGui::SameLine();
-      const char* const emissive_auto_tooltip = "Auto scales the boost to your Peak Brightness so glowing materials keep the same relative brightness (2.0 at 1000 nits).";
-      if (ImGui::Checkbox("Auto##EmissiveBoostAuto", &g_emissive_boost_auto))
-      {
-         reshade::set_config_value(runtime, NAME, "EmissiveBoostAuto", uint32_t(g_emissive_boost_auto ? 1u : 0u));
-         cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
-         device_data.cb_luma_global_settings_dirty = true;
-      }
-      tooltip(emissive_auto_tooltip, emissive_auto_tooltip);
-      // Reset: the user's 2.0 with Auto on
-      if (!g_emissive_boost_auto || g_emissive_boost_user != 2.f)
-      {
-         ImGui::SameLine();
-         ImGui::PushID("EmissiveBoostReset");
-         if (ImGui::SmallButton(ICON_FK_UNDO))
-         {
-            g_emissive_boost_user = 2.f;
-            g_emissive_boost_auto = true;
-            reshade::set_config_value(runtime, NAME, "EmissiveBoost", g_emissive_boost_user);
-            reshade::set_config_value(runtime, NAME, "EmissiveBoostAuto", uint32_t(1u));
-            cb_luma_global_settings.GameSettings.EmissiveBoost = GetAppliedEmissiveBoost();
-            device_data.cb_luma_global_settings_dirty = true;
-         }
-         ImGui::PopID();
-      }
-      ImGui::EndDisabled();
       ImGui::EndDisabled();
 
-      // Moon & Sky Highlights is HDR only, like Emissive Boost
-      ImGui::BeginDisabled(!hdr);
-      float sky_shown = g_sky_boost_auto ? cb_luma_global_settings.GameSettings.SkyHighlightBoost : g_sky_boost_user;
-      ImGui::BeginDisabled(g_sky_boost_auto);
-      if (ImGui::SliderFloat("Moon & Sky Highlights##SkyHighlightBoost", &sky_shown, 1.f, 8.f, "%.2f"))
+      // Material Highlights: HDR only. With Auto on, the slider is disabled and shows the applied (automatic) value; turning Auto off keeps that value as the user's.
+      begin_section("Material Highlights", luma_tonemap && hdr, needs_hdr);
+      auto draw_boost = [&](const char* slider_label, const char* auto_label, const char* key, const char* auto_key, float& user_value, bool& auto_on, float& applied_value, float min_value, float max_value, float default_value,
+                            const std::function<float()>& get_applied, const char* slider_tooltip, const char* slider_tooltip_enthusiast, const char* auto_tooltip, const char* auto_tooltip_enthusiast)
       {
-         g_sky_boost_user = sky_shown;
-         reshade::set_config_value(runtime, NAME, "SkyHighlightBoost", g_sky_boost_user);
-         cb_luma_global_settings.GameSettings.SkyHighlightBoost = GetAppliedSkyHighlightBoost();
-         device_data.cb_luma_global_settings_dirty = true;
-      }
-      ImGui::EndDisabled();
-      if (!hdr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("HDR only");
-      else
-         tooltip("Expands the brightest sky texels (the moon) above paper white and gives them a bloom glow. Auto scales it to your Peak Brightness (4x paper white at 1000 nits). 1 = vanilla.",
-            "Expands the brightest sky texels (the moon) above paper white and gives them a bloom glow. Auto scales it to your Peak Brightness (4x paper white at 1000 nits). 1 = vanilla.");
-      ImGui::SameLine();
-      const char* const sky_auto_tooltip = "Auto scales the boost to your Peak Brightness (4x paper white at 1000 nits).";
-      if (ImGui::Checkbox("Auto##SkyHighlightBoostAuto", &g_sky_boost_auto))
-      {
-         reshade::set_config_value(runtime, NAME, "SkyHighlightBoostAuto", uint32_t(g_sky_boost_auto ? 1u : 0u));
-         cb_luma_global_settings.GameSettings.SkyHighlightBoost = GetAppliedSkyHighlightBoost();
-         device_data.cb_luma_global_settings_dirty = true;
-      }
-      tooltip(sky_auto_tooltip, sky_auto_tooltip);
-      // Reset: the user's 4.0 with Auto on
-      if (!g_sky_boost_auto || g_sky_boost_user != 4.f)
-      {
-         ImGui::SameLine();
-         ImGui::PushID("SkyHighlightBoostReset");
-         if (ImGui::SmallButton(ICON_FK_UNDO))
+         float shown = auto_on ? applied_value : user_value;
+         ImGui::BeginDisabled(auto_on);
+         if (ImGui::SliderFloat(slider_label, &shown, min_value, max_value, "%.2f", ImGuiSliderFlags_AlwaysClamp))
          {
-            g_sky_boost_user = 4.f;
-            g_sky_boost_auto = true;
-            reshade::set_config_value(runtime, NAME, "SkyHighlightBoost", g_sky_boost_user);
-            reshade::set_config_value(runtime, NAME, "SkyHighlightBoostAuto", uint32_t(1u));
-            cb_luma_global_settings.GameSettings.SkyHighlightBoost = GetAppliedSkyHighlightBoost();
+            user_value = shown;
+            reshade::set_config_value(runtime, NAME, key, user_value);
+            applied_value = get_applied();
             device_data.cb_luma_global_settings_dirty = true;
          }
-         ImGui::PopID();
-      }
+         ImGui::EndDisabled();
+         tooltip(slider_tooltip, slider_tooltip_enthusiast);
+         ImGui::SameLine();
+         const float applied_before = get_applied(); // What the user sees right now (the automatic value while Auto is on)
+         if (ImGui::Checkbox(auto_label, &auto_on))
+         {
+            if (!auto_on) // Auto turned off: the slider continues from the value that was applied
+            {
+               user_value = std::clamp(applied_before, min_value, max_value);
+               reshade::set_config_value(runtime, NAME, key, user_value);
+            }
+            reshade::set_config_value(runtime, NAME, auto_key, uint32_t(auto_on ? 1u : 0u));
+            applied_value = get_applied();
+            device_data.cb_luma_global_settings_dirty = true;
+         }
+         tooltip(auto_tooltip, auto_tooltip_enthusiast);
+         // Reset: the default user value with Auto on
+         if (!auto_on || user_value != default_value)
+         {
+            ImGui::SameLine();
+            ImGui::PushID(key);
+            if (ImGui::SmallButton(ICON_FK_UNDO))
+            {
+               user_value = default_value;
+               auto_on = true;
+               reshade::set_config_value(runtime, NAME, key, user_value);
+               reshade::set_config_value(runtime, NAME, auto_key, uint32_t(1u));
+               applied_value = get_applied();
+               device_data.cb_luma_global_settings_dirty = true;
+            }
+            ImGui::PopID();
+         }
+      };
+      draw_boost("Emissive Boost##EmissiveBoost", "Auto##EmissiveBoostAuto", "EmissiveBoost", "EmissiveBoostAuto", g_emissive_boost_user, g_emissive_boost_auto, cb_luma_global_settings.GameSettings.EmissiveBoost, 1.f, 4.f, 2.f,
+         [this] { return GetAppliedEmissiveBoost(); },
+         "Brightens glowing materials (neon, signs, lamps) using the game's per material glow mask. The value is a multiplier on emissive surfaces. 1 = vanilla. Default: Auto.",
+         "Multiplier on the emissive term of surfaces, masked by the game's per material glow mask (neon, signs, lamps), applied before the display rolloff. 1 = vanilla. Default: Auto.",
+         "Auto follows your Peak Brightness, the scene Paper White and the Rolloff Strength, so glowing materials keep the same relative brightness on any display. The value is a multiplier on emissive surfaces (2.0 at 1000 nits). Default: On.",
+         "Auto puts a reference neon (1.5 x paper white x boost 2.0 = 3.0 paper whites, after the rolloff, on a 1000 nit display with 203 nit paper white) at the same PQ position between paper white and peak on your display, inverting the rolloff for your Peak Brightness, scene Paper White and Rolloff Strength. Boost = result / 1.5, clamped to 1-4; 1 when the peak is at or below paper white. UI brightness is not involved. Default: On.");
+      draw_boost("Moon & Sky Highlights##SkyHighlightBoost", "Auto##SkyHighlightBoostAuto", "SkyHighlightBoost", "SkyHighlightBoostAuto", g_sky_boost_user, g_sky_boost_auto, cb_luma_global_settings.GameSettings.SkyHighlightBoost, 1.f, 8.f, 4.f,
+         [this] { return GetAppliedSkyHighlightBoost(); },
+         "Expands the brightest sky texels (the moon) above paper white and gives them a bloom glow. The value is the highlight peak in multiples of paper white. 1 = vanilla. Default: Auto.",
+         "Expands the brightest sky texels (the moon) toward this many paper whites, before the display rolloff, and gives them a bloom glow. 1 = vanilla. Default: Auto.",
+         "Auto follows your Peak Brightness, the scene Paper White and the Rolloff Strength. The value is the highlight peak in multiples of paper white (4x at 1000 nits). Default: On.",
+         "Auto puts a reference moon highlight (4.0 paper whites, after the rolloff, on a 1000 nit display with 203 nit paper white) at the same PQ position between paper white and peak on your display, inverting the rolloff for your Peak Brightness, scene Paper White and Rolloff Strength. Clamped to 1-8; 1 when the peak is at or below paper white. UI brightness is not involved. Default: On.");
+      draw_boost("FX Highlights##FXHighlightBoost", "Auto##FXHighlightBoostAuto", "FXHighlightBoost", "FXHighlightBoostAuto", g_fx_boost_user, g_fx_boost_auto, cb_luma_global_settings.GameSettings.FXHighlightBoost, 1.f, 8.f, 3.f,
+         [this] { return GetAppliedFXHighlightBoost(); },
+         "Expands the brightest texels of particles and effects (fire, sparks, light glows) above paper white; dim smoke and dust stay as they are. The value is the highlight peak in multiples of paper white. 1 = vanilla. Default: Auto.",
+         "Expands the brightest texels of particles and effects (fire, sparks, light glows) toward this many paper whites, before the display rolloff; dim smoke and dust stay as they are. 1 = vanilla. Default: Auto.",
+         "Auto follows your Peak Brightness, the scene Paper White and the Rolloff Strength. The value is the highlight peak in multiples of paper white (3x at 1000 nits). Default: On.",
+         "Auto puts a reference FX highlight (3.0 paper whites, after the rolloff, on a 1000 nit display with 203 nit paper white) at the same PQ position between paper white and peak on your display, inverting the rolloff for your Peak Brightness, scene Paper White and Rolloff Strength. Clamped to 1-8; 1 when the peak is at or below paper white. UI brightness is not involved. Default: On.");
       ImGui::EndDisabled();
 
-      // FX Highlights is HDR only, like Moon & Sky Highlights
-      ImGui::BeginDisabled(!hdr);
-      float fx_shown = g_fx_boost_auto ? cb_luma_global_settings.GameSettings.FXHighlightBoost : g_fx_boost_user;
-      ImGui::BeginDisabled(g_fx_boost_auto);
-      if (ImGui::SliderFloat("FX Highlights##FXHighlightBoost", &fx_shown, 1.f, 8.f, "%.2f"))
-      {
-         g_fx_boost_user = fx_shown;
-         reshade::set_config_value(runtime, NAME, "FXHighlightBoost", g_fx_boost_user);
-         cb_luma_global_settings.GameSettings.FXHighlightBoost = GetAppliedFXHighlightBoost();
-         device_data.cb_luma_global_settings_dirty = true;
-      }
+      // Image Quality: the scene renders at the render scale and DLSS / FSR take it to the output size, sharpening runs after them
+      ImGui::SeparatorText("Image Quality");
+      const bool sr_available = device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::FSR_4;
+      if (!sr_available)
+         ImGui::TextDisabled("%s", "Off: select DLSS or FSR in Super Resolution");
+      ImGui::BeginDisabled(!sr_available);
+      if (ImGui::SliderInt("Render Scale##RenderScale", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+         reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
+      tooltip("Renders the 3D scene at this percentage of your resolution, then DLSS or FSR upscales it. Post-processing, bloom and UI stay at full resolution. 100% is native, 67% is about Quality, 50% is about Performance. Default: 100%.",
+         "Renders the scene (and its ambient occlusion) at this percentage of the output size before DLSS/FSR upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias. Default: 100%.");
+      DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
       ImGui::EndDisabled();
-      if (!hdr && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("HDR only");
-      else
-         tooltip("Expands the brightest texels of particles and effects (fire, sparks, light glows) above paper white; dim smoke and dust stay as they are. Auto scales it to your Peak Brightness. 1 = vanilla.",
-            "Expands the brightest texels of particles and effects (fire, sparks, light glows) above paper white; dim smoke and dust stay as they are. Auto scales it to your Peak Brightness. 1 = vanilla.");
-      ImGui::SameLine();
-      const char* const fx_auto_tooltip = "Auto scales the boost to your Peak Brightness (3x paper white at 1000 nits).";
-      if (ImGui::Checkbox("Auto##FXHighlightBoostAuto", &g_fx_boost_auto))
+
+      bool anisotropic_16x = BatmanTexFilter::g_anisotropic_16x != 0;
+      if (ImGui::Checkbox("16x Anisotropic Filtering##AnisotropicFiltering16x", &anisotropic_16x))
       {
-         reshade::set_config_value(runtime, NAME, "FXHighlightBoostAuto", uint32_t(g_fx_boost_auto ? 1u : 0u));
-         cb_luma_global_settings.GameSettings.FXHighlightBoost = GetAppliedFXHighlightBoost();
-         device_data.cb_luma_global_settings_dirty = true;
+         BatmanTexFilter::g_anisotropic_16x = anisotropic_16x ? 1u : 0u;
+         reshade::set_config_value(runtime, NAME, "AnisotropicFiltering16x", BatmanTexFilter::g_anisotropic_16x);
       }
-      tooltip(fx_auto_tooltip, fx_auto_tooltip);
-      // Reset: the user's 3.0 with Auto on
-      if (!g_fx_boost_auto || g_fx_boost_user != 3.f)
-      {
-         ImGui::SameLine();
-         ImGui::PushID("FXHighlightBoostReset");
-         if (ImGui::SmallButton(ICON_FK_UNDO))
-         {
-            g_fx_boost_user = 3.f;
-            g_fx_boost_auto = true;
-            reshade::set_config_value(runtime, NAME, "FXHighlightBoost", g_fx_boost_user);
-            reshade::set_config_value(runtime, NAME, "FXHighlightBoostAuto", uint32_t(1u));
-            cb_luma_global_settings.GameSettings.FXHighlightBoost = GetAppliedFXHighlightBoost();
-            device_data.cb_luma_global_settings_dirty = true;
-         }
-         ImGui::PopID();
-      }
+      tooltip("Sharper textures at a slant and in the distance (ground, walls, painted ink lines). Applies to the game's repeating textures. Default: On.",
+         "Forces 16x anisotropic filtering on the game's trilinear / anisotropic pixel shader samplers with WRAP or MIRROR addressing (clamped screen and environment samplers are left alone). Off keeps the game's own filter. The render scale's negative mip bias is applied either way. Default: On.");
+      DrawResetButton(BatmanTexFilter::g_anisotropic_16x, BatmanTexFilter::default_anisotropic_16x, "AnisotropicFiltering16x", runtime);
+
+      ImGui::BeginDisabled(!sr_available);
+      if (ImGui::SliderFloat("Sharpening##RCASSharpness", &g_rcas_sharpness, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+         reshade::set_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
+      tooltip("Sharpens the image after DLSS / FSR. 0 is off. Default: 0.",
+         "AMD FidelityFX RCAS after DLSS / FSR (not applied without them). 0 = off. Default: 0.");
+      DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
       ImGui::EndDisabled();
 
       // SDR Output: HDR output is already dithered
@@ -2363,8 +2300,8 @@ public:
          reshade::set_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
          device_data.cb_luma_global_settings_dirty = true;
       }
-      tooltip("Hides color banding in dark gradients.",
-         "Triangular noise of one 8 bit sRGB step on the final output, which the OS stores at 8 bits in SDR, varying every frame. The mod renders at 16 bits internally, so this removes the banding added by the last quantization.");
+      tooltip("Hides color banding in dark gradients. Default: On.",
+         "Triangular noise of one 8 bit sRGB step on the final output, which the OS stores at 8 bits in SDR, varying every frame. The mod renders at 16 bits internally, so this removes the banding added by the last quantization. Default: On.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.Dithering, default_luma_global_game_settings.Dithering, "Dithering", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       bool sdr_tonemap = cb_luma_global_settings.GameSettings.SDRTonemap > 0.f;
@@ -2374,49 +2311,56 @@ public:
          reshade::set_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
          device_data.cb_luma_global_settings_dirty = true;
       }
-      tooltip("Keeps detail in bright highlights by easing them into white instead of clipping them like the original game. Default off (vanilla).",
-         "SDR only. Runs the unclipped HDR tonemap path, then a per channel C-infinity rolloff to SDR white in the final pass (identity up to 0.8). Off = the original hard clip. Default off.");
+      tooltip("Keeps detail in bright highlights by easing them into white instead of clipping them like the original game. Default: Off (vanilla).",
+         "SDR only. Runs the unclipped HDR tonemap path, then a per channel C-infinity rolloff to SDR white in the final pass (identity up to 0.8). Off = the original hard clip. Default: Off.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.SDRTonemap, default_luma_global_game_settings.SDRTonemap, "SDRTonemap", runtime))
          device_data.cb_luma_global_settings_dirty = true;
       ImGui::EndDisabled();
 
-      // Render scale: the scene renders at this percentage of the output size, DLSS / FSR take it to the output size
-      ImGui::SeparatorText("Render Scale");
-      const bool render_scale_available = device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::FSR_4;
-      if (!render_scale_available)
-         ImGui::TextDisabled("%s", "Off: select DLSS or FSR in Super Resolution (above).");
-      ImGui::BeginDisabled(!render_scale_available);
-      if (ImGui::SliderInt("Render Scale (%)##RenderScale", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
-         reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
-      tooltip("Renders the 3D scene at this percentage of your resolution, then DLSS or FSR upscales it. Post-processing, bloom and UI stay at full resolution. 100% is native, 67% is about Quality, 50% is about Performance.",
-         "Renders the scene (and its ambient occlusion) at this percentage of the output size before DLSS/FSR upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias.");
-      DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
-      ImGui::EndDisabled();
-
-      bool anisotropic_16x = BatmanTexFilter::g_anisotropic_16x != 0;
-      if (ImGui::Checkbox("16x Anisotropic Filtering##AnisotropicFiltering16x", &anisotropic_16x))
+      // Advanced: rarely changed options, each keeping the conditions of what it affects
+      if (ImGui::TreeNode("Advanced"))
       {
-         BatmanTexFilter::g_anisotropic_16x = anisotropic_16x ? 1u : 0u;
-         reshade::set_config_value(runtime, NAME, "AnisotropicFiltering16x", BatmanTexFilter::g_anisotropic_16x);
-      }
-      tooltip("Sharper textures at a slant and in the distance (ground, walls, painted ink lines). Applies to the game's repeating textures. Default on.",
-         "Forces 16x anisotropic filtering on the game's trilinear / anisotropic pixel shader samplers with WRAP or MIRROR addressing (clamped screen and environment samplers are left alone). Off keeps the game's own filter. The render scale's negative mip bias is applied either way. Default on.");
-      DrawResetButton(BatmanTexFilter::g_anisotropic_16x, BatmanTexFilter::default_anisotropic_16x, "AnisotropicFiltering16x", runtime);
+         if (!luma_tonemap)
+            ImGui::TextDisabled("%s", needs_luma_tonemap);
+         else if (!hdr)
+            ImGui::TextDisabled("%s", "Rolloff Mode off: needs HDR output.");
+         ImGui::BeginDisabled(!(luma_tonemap && hdr));
+         const char* highlights_rolloff_mode_items[] = {"Max Channel (keeps hue)", "Per Channel (vanilla-like)"};
+         int highlights_rolloff_mode = static_cast<int>(cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
+         if (ImGui::Combo("Rolloff Mode##HighlightsRolloffMode", &highlights_rolloff_mode, highlights_rolloff_mode_items, IM_ARRAYSIZE(highlights_rolloff_mode_items)))
+         {
+            cb_luma_global_settings.GameSettings.HighlightsRolloffMode = static_cast<uint32_t>(highlights_rolloff_mode);
+            reshade::set_config_value(runtime, NAME, "HighlightsRolloffMode", cb_luma_global_settings.GameSettings.HighlightsRolloffMode);
+            device_data.cb_luma_global_settings_dirty = true;
+         }
+         tooltip("Max Channel keeps the hue and saturation of bright colors. Per Channel desaturates very bright colors toward white, like film. Default: Per Channel.",
+            "Max Channel scales RGB by the rolled off largest channel (CInfinityRollOff::MaxChannel), keeping ratios. Per Channel applies the same curve to each BT.2020 channel (CInfinityRollOff::Apply), desaturating very bright colors toward white. Default: Per Channel.");
+         if (DrawResetButton(cb_luma_global_settings.GameSettings.HighlightsRolloffMode, default_luma_global_game_settings.HighlightsRolloffMode, "HighlightsRolloffMode", runtime))
+            device_data.cb_luma_global_settings_dirty = true;
+         ImGui::EndDisabled();
 
-      // Sharpening
-      ImGui::SeparatorText("Sharpening");
-      if (ImGui::SliderFloat("Sharpening##RCASSharpness", &g_rcas_sharpness, 0.f, 1.f, "%.2f"))
-         reshade::set_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
-      tooltip("Sharpens the image after DLSS / FSR. Has no effect when Super Resolution is off. 0 is off.",
-         "AMD FidelityFX RCAS after DLSS / FSR (not applied without them). 0 = off.");
-      DrawResetButton(g_rcas_sharpness, default_rcas_sharpness, "RCASSharpness", runtime);
+         ImGui::BeginDisabled(!luma_tonemap);
+         bool bloom_wide_blur = cb_luma_global_settings.GameSettings.BloomWideBlur != 0;
+         if (ImGui::Checkbox("Bloom Wide Blur##BloomWideBlur", &bloom_wide_blur))
+         {
+            cb_luma_global_settings.GameSettings.BloomWideBlur = bloom_wide_blur ? 1u : 0u;
+            reshade::set_config_value(runtime, NAME, "BloomWideBlur", cb_luma_global_settings.GameSettings.BloomWideBlur);
+            device_data.cb_luma_global_settings_dirty = true;
+         }
+         tooltip("Wider, softer 9 tap gaussian glow instead of the game's 5 tap blur. Works in SDR and HDR. Default: Off.",
+            "Replaces the game's 5 tap bloom blur with a 9 tap gaussian (wider radius, softer falloff). Works in SDR and HDR. Default: Off.");
+         if (DrawResetButton(cb_luma_global_settings.GameSettings.BloomWideBlur, default_luma_global_game_settings.BloomWideBlur, "BloomWideBlur", runtime))
+            device_data.cb_luma_global_settings_dirty = true;
+         ImGui::EndDisabled();
+         ImGui::TreePop();
+      }
 
       ImGui::NewLine();
       ImGui::Separator();
       if (ImGui::Checkbox("Enthusiast Tooltips##EnthusiastTooltips", &g_enthusiast_tooltips))
          reshade::set_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
-      tooltip("Shows technical descriptions of how each option works instead of these short ones.",
-         "Technical descriptions of how each option works. Off shows short, plain ones.");
+      tooltip("Shows technical descriptions of how each option works instead of these short ones. Default: Off.",
+         "Technical descriptions of how each option works. Off shows short, plain ones. Default: Off.");
 
       // Credits and links, at the bottom of the menu
       ImGui::NewLine();
