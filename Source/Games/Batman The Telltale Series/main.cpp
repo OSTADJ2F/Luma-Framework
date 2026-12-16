@@ -205,6 +205,99 @@ thread_local float t_ao_uv_scale[2] = {1.f, 1.f};
 constexpr float kRenderUVNoClamp = 65504.f;
 thread_local float t_ao_uv_max[2] = {kRenderUVNoClamp, kRenderUVNoClamp};
 
+// Render scale, the clustered light grid: 0x1FCA3812 builds an 80x45x16 grid (one cell per 32x32 pixel tile) that the lit materials read at SV_Position >> 5. It places each tile's corners
+// at (tile * 32, tile * 32 + 32) * cb0[7].zw (= 1 / output size) mapped to NDC. The pre-upscaler scene only fills the top left render size sub-rect, so its pixels would look up the wrong tiles:
+// before the upscaler the dispatch runs with its constant buffer's row 7 .zw = 1 / render size, in a copy of the bound range (the game's buffer is untouched). The other grid builders after the
+// upscaler (3D UI, post) keep their constants. Every dumped variant (Season 1 and 2) is this one shader.
+constexpr uint32_t kLightGridComputeShaders[] = {0x1FCA3812};
+constexpr UINT kLightGridInvSizeRow = 7;
+// Counter: light grid dispatches that ran with the render size (per frame, see "OnPresent()")
+uint32_t g_rs_light_grid_patched_frame = 0, g_rs_light_grid_patched = 0;
+
+// Dispatches with the patched constants. Returns false (nothing changed, the caller runs the dispatch as it is) if the bound buffer can't be copied.
+// The mod's buffers are per thread (no lock), created outside of any lock, and not captured by the handlers.
+bool DispatchLightGridAtRenderSize(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, UINT render_width, UINT render_height, std::function<void()>& original_draw_dispatch_func)
+{
+   struct Buffers
+   {
+      ID3D11Device* device = nullptr;
+      ComPtr<ID3D11Buffer> copy;
+      UINT copy_bytes = 0;
+      ComPtr<ID3D11Buffer> inv_size;
+      UINT width = 0, height = 0;
+   };
+   thread_local Buffers buffers;
+
+   ComPtr<ID3D11DeviceContext1> context1;
+   if (FAILED(native_device_context->QueryInterface(IID_PPV_ARGS(context1.put()))) || !context1)
+      return false;
+   ComPtr<ID3D11Buffer> original;
+   UINT first_constant = 0, num_constants = 0;
+   context1->CSGetConstantBuffers1(0, 1, original.put(), &first_constant, &num_constants);
+   if (!original)
+      return false;
+   D3D11_BUFFER_DESC original_desc = {};
+   original->GetDesc(&original_desc);
+   const UINT total_rows = original_desc.ByteWidth / 16;
+   const bool whole_buffer = first_constant == 0 && num_constants >= total_rows;
+   if (first_constant >= total_rows)
+      return false;
+   const UINT rows = (std::min)(num_constants, total_rows - first_constant);
+   if (rows <= kLightGridInvSizeRow || !(original_desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER))
+      return false;
+   const UINT copy_bytes = rows * 16;
+
+   if (buffers.device != native_device)
+      buffers = {};
+   buffers.device = native_device;
+   if (!buffers.copy || buffers.copy_bytes != copy_bytes || !buffers.inv_size || buffers.width != render_width || buffers.height != render_height)
+   {
+      const BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
+      if (!buffers.copy || buffers.copy_bytes != copy_bytes)
+      {
+         D3D11_BUFFER_DESC desc = {};
+         desc.ByteWidth = copy_bytes;
+         desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         buffers.copy.reset();
+         buffers.copy_bytes = 0;
+         if (FAILED(native_device->CreateBuffer(&desc, nullptr, buffers.copy.put())))
+            return false;
+         buffers.copy_bytes = copy_bytes;
+      }
+      if (!buffers.inv_size || buffers.width != render_width || buffers.height != render_height)
+      {
+         const float inv_size[2] = {1.f / float(render_width), 1.f / float(render_height)};
+         D3D11_BUFFER_DESC desc = {};
+         desc.ByteWidth = sizeof(inv_size);
+         desc.Usage = D3D11_USAGE_IMMUTABLE;
+         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE; // never bound: the buffer is only a copy source
+         D3D11_SUBRESOURCE_DATA data = {inv_size, 0, 0};
+         buffers.inv_size.reset();
+         if (FAILED(native_device->CreateBuffer(&desc, &data, buffers.inv_size.put())))
+            return false;
+         buffers.width = render_width;
+         buffers.height = render_height;
+      }
+   }
+
+   D3D11_BOX range_box = {first_constant * 16, 0, 0, (first_constant + rows) * 16, 1, 1};
+   native_device_context->CopySubresourceRegion(buffers.copy.get(), 0, 0, 0, 0, original.get(), 0, &range_box);
+   D3D11_BOX inv_box = {0, 0, 0, 8, 1, 1};
+   native_device_context->CopySubresourceRegion(buffers.copy.get(), 0, kLightGridInvSizeRow * 16 + 8, 0, 0, buffers.inv_size.get(), 0, &inv_box);
+
+   ID3D11Buffer* const patched = buffers.copy.get();
+   native_device_context->CSSetConstantBuffers(0, 1, &patched);
+   original_draw_dispatch_func();
+   ID3D11Buffer* const restore = original.get();
+   if (whole_buffer)
+      native_device_context->CSSetConstantBuffers(0, 1, &restore);
+   else
+      context1->CSSetConstantBuffers1(0, 1, &restore, &first_constant, &num_constants);
+   g_rs_light_grid_patched_frame++;
+   return true;
+}
+
 // Settings menu: show technical tooltips instead of the short ones
 bool g_enthusiast_tooltips = false;
 constexpr uint32_t tonemap_type_hash = char_ptr_crc32("TONEMAP_TYPE");
@@ -355,7 +448,7 @@ public:
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
       // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
-      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}, {"rs.unknown_scene_rt_draws", &g_rs_unknown_scene_rt_draws}, {"rs.ao_not_replaced", &g_rs_ao_not_replaced}});
+      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}, {"rs.unknown_scene_rt_draws", &g_rs_unknown_scene_rt_draws}, {"rs.ao_not_replaced", &g_rs_ao_not_replaced}, {"rs.light_grid_patched", &g_rs_light_grid_patched}});
       Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
       Mcp::RegisterCounters({{"lightcap.patched_shaders", &BatmanLightCap::g_patched_shaders}});
@@ -1313,6 +1406,19 @@ public:
       t_ao_uv_max[0] = t_ao_uv_max[1] = kRenderUVNoClamp;
       const bool is_graphics_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
       const bool render_scale_pre_upscaler = g_render_scale_active && g_pre_upscaler_phase;
+      // Render scale: the light grid builder runs with the render size constants (see "DispatchLightGridAtRenderSize()")
+      if (original_draw_dispatch_func && render_scale_pre_upscaler && (stages & reshade::api::shader_stage::compute) != 0)
+      {
+         for (const uint32_t hash : kLightGridComputeShaders)
+         {
+            if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::compute))
+            {
+               if (DispatchLightGridAtRenderSize(native_device, native_device_context, g_render_width, g_render_height, *original_draw_dispatch_func))
+                  return DrawOrDispatchOverrideType::Replaced;
+               break;
+            }
+         }
+      }
       D3D11_VIEWPORT ao_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
       D3D11_VIEWPORT ao_scaled_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
       UINT ao_viewport_count = 0;
@@ -1727,6 +1833,8 @@ public:
       g_rs_unknown_scene_rt_draws_frame = 0;
       g_rs_ao_not_replaced = g_rs_ao_not_replaced_frame;
       g_rs_ao_not_replaced_frame = 0;
+      g_rs_light_grid_patched = g_rs_light_grid_patched_frame;
+      g_rs_light_grid_patched_frame = 0;
       device_data.render_resolution.x = float(render_width);
       device_data.render_resolution.y = float(render_height);
 
