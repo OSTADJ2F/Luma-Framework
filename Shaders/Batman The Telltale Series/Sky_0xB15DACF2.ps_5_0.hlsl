@@ -7,13 +7,7 @@
 
 #include "Includes/Common.hlsl"
 
-#ifndef SKY_EXPAND_KNEE
-#define SKY_EXPAND_KNEE 0.6
-#endif
-// Must stay <= EMISSIVE_MASK_START (0.15, Includes/EmissiveBoost.hlsl), otherwise the Emissive Boost boosts the moon a second time.
-#ifndef SKY_GLOW_MASK
-#define SKY_GLOW_MASK 0.15
-#endif
+#include "Includes/SkyHighlight.hlsl"
 
 cbuffer cb0 : register(b0)
 {
@@ -117,12 +111,9 @@ void main(
 
 #if TONEMAP_TYPE != 0
   // HDR: expand the brightest sky texels (the moon) on scene draws only (SkyExpand), not on menu backdrops.
-  if (LumaSettings.DisplayMode == 1 && LumaData.GameData.SkyExpand > 0.5 && LumaSettings.GameSettings.SkyHighlightBoost > 1.0)
+  if (SkyHighlightActive())
   {
-    float peak = max(max(o0.x, o0.y), o0.z);
-    float e = saturate((peak - SKY_EXPAND_KNEE) / (1.0 - SKY_EXPAND_KNEE));
-    float scale = 1.0 + (LumaSettings.GameSettings.SkyHighlightBoost - 1.0) * e * e;
-    o0.xyz *= scale;
+    float e = SkyHighlightExpand(o0.xyz);
     o1.x = max(o1.x, SKY_GLOW_MASK * e);
   }
 #endif
