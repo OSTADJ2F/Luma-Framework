@@ -1037,24 +1037,24 @@ public:
             {
                const UINT scaled_width = RenderScaledExtent(UINT(ao_viewports[0].Width), g_render_scale_x);
                const UINT scaled_height = RenderScaledExtent(UINT(ao_viewports[0].Height), g_render_scale_y);
-               // The scale is the viewport's own ratio, so pixel index math (floor(v0 * size)) lands on whole pixels
-               const float scale_x = float(scaled_width) / ao_viewports[0].Width;
-               const float scale_y = float(scaled_height) / ao_viewports[0].Height;
-               t_ao_uv_scale[0] = scale_x;
-               t_ao_uv_scale[1] = scale_y;
-               if (source_desc.Width > 0 && source_desc.Height > 0 && !reads_no_texture)
-               {
-                  t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, scale_x)) - 0.5f) / float(source_desc.Width);
-                  t_ao_uv_max[1] = (float(RenderScaledExtent(source_desc.Height, scale_y)) - 0.5f) / float(source_desc.Height);
-               }
+               // The scale is the viewport's own ratio (below), so pixel index math (floor(v0 * size)) lands on whole pixels
                bool last_pass = false;
                for (const uint32_t hash : kAOLastPixelShaders)
                   last_pass |= ao_hash == hash;
+               // The last pass draws 1 texel more each way: its scale grows with it so the texel mapping stays 1:1 (RenderUVMax below stays at the sub-rect, the guard texel replicates the last one)
+               const UINT guard = last_pass ? 1u : 0u;
+               t_ao_uv_scale[0] = float(scaled_width + guard) / ao_viewports[0].Width;
+               t_ao_uv_scale[1] = float(scaled_height + guard) / ao_viewports[0].Height;
+               if (source_desc.Width > 0 && source_desc.Height > 0 && !reads_no_texture)
+               {
+                  t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, g_render_scale_x)) - 0.5f) / float(source_desc.Width);
+                  t_ao_uv_max[1] = (float(RenderScaledExtent(source_desc.Height, g_render_scale_y)) - 0.5f) / float(source_desc.Height);
+               }
                for (UINT i = 0; i < ao_viewport_count; i++)
                {
                   ao_scaled_viewports[i] = ao_viewports[i];
-                  ao_scaled_viewports[i].Width = (std::min)(ao_viewports[i].Width, float(scaled_width + (last_pass ? 1u : 0u)));
-                  ao_scaled_viewports[i].Height = (std::min)(ao_viewports[i].Height, float(scaled_height + (last_pass ? 1u : 0u)));
+                  ao_scaled_viewports[i].Width = (std::min)(ao_viewports[i].Width, float(scaled_width + guard));
+                  ao_scaled_viewports[i].Height = (std::min)(ao_viewports[i].Height, float(scaled_height + guard));
                }
                ao_draw = true;
             }
