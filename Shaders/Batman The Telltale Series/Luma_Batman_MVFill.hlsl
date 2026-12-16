@@ -15,7 +15,9 @@ cbuffer MotionVectorFillConstants : register(b0)
    row_major float4x4 reprojection;
    // 1: reproject the sentinel pixels from the depth; 0: only turn them to zero (the toggle is off, or the depth can't be read)
    uint reproject;
-   uint3 padding;
+   // The render size: the scene (and its motion vectors) fill the top left of the target (render scale), the rest is not read by the upscaler
+   uint2 RenderSize;
+   uint padding;
 };
 
 // The scene's device depth (reversed Z: far = 0), as R32_FLOAT
@@ -24,8 +26,7 @@ Texture2D<float> scene_depth : register(t0);
 RWTexture2D<float2> motion_vectors : register(u0);
 
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
-   uint2 size;
-   motion_vectors.GetDimensions(size.x, size.y);
+   const uint2 size = RenderSize;
    if (any(id.xy >= size))
       return;
    // A pixel a patched draw wrote stays as it is

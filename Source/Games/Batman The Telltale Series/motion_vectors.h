@@ -597,7 +597,7 @@ namespace BatmanMotionVectors
 
    // Fills the sentinel pixels of the target before DLSS (see "Luma_Batman_MVFill.hlsl"): reprojected from the scene depth "depth" (R32G8X24 typeless,
    // read as R32_FLOAT) when the toggle is on, else zeroed. Recorded on the context's current compute and output state: the caller restores
-   // it. False if the fill can't run, then DLSS must not run either (the sentinel would reach it).
+   // it. "width" and "height" are the render size. False if the fill can't run, then DLSS must not run either (the sentinel would reach it).
    inline bool Fill(ID3D11Device* device, ID3D11DeviceContext* context, State& state, ID3D11Resource* depth, ID3D11ComputeShader* shader, UINT width, UINT height)
    {
       const CreatingOwnObjects creating_own_objects; // the D3D objects below are the mod's (see "g_creating_own_objects")
@@ -607,7 +607,8 @@ namespace BatmanMotionVectors
       {
          float reprojection[16];
          UINT reproject;
-         UINT padding[3];
+         UINT render_size[2]; // The render size (width, height): the fill covers the top left of the target (see the render scale in "main.cpp")
+         UINT padding;
       };
       static_assert(sizeof(FillConstants) == 80, "The constant buffer is 5 float4");
       ComPtr<ID3D11ShaderResourceView> depth_srv;
@@ -642,6 +643,8 @@ namespace BatmanMotionVectors
             constants.reprojection[i] = (i % 5 == 0) ? 1.f : 0.f;
       }
       constants.reproject = reproject ? 1u : 0u;
+      constants.render_size[0] = width;
+      constants.render_size[1] = height;
 
       if (!state.fill_constants.get())
       {

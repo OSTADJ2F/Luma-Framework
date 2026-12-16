@@ -59,6 +59,8 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    bool dlss_reset = true;
    unsigned int dlss_output_width = 0;
    unsigned int dlss_output_height = 0;
+   unsigned int dlss_render_width = 0;
+   unsigned int dlss_render_height = 0;
    SR::Type dlss_sr_type = SR::Type::None;
    // DLSS drew this frame (the SMAA passes are then replaced), and the bloom prefilter tried it this frame
    bool dlss_scene_frame = false;
@@ -66,7 +68,9 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    // The bloom prefilter (0x82CC606A) was drawn this frame: the draws after it are after the bloom (see "UpdateLumaInstanceDataCB()"). Reset in "OnPresent()".
    bool prefilter_ran_this_frame = false;
 
-   // The depth of this frame's scene draws (the DSV, remembered by "OnDrawOrDispatchBatman()"), read by DLSS
+   // The depth of this frame's scene draws (the DSV, remembered by "OnDrawOrDispatchBatman()"), read by DLSS. Reset in "OnPresent()".
+   ComPtr<ID3D11Resource> scene_depth_frame_resource;
+   // The scene depth DLSS used (kept across frames, so the render scale knows it before this frame's first scene draw: the depth only prepass shrinks with it). Dropped on a size change.
    ComPtr<ID3D11Resource> scene_depth_resource;
 
    // "IsBackBuffer()": the last resource tested (raw, identity only) and its answer. Reset in "OnPresent()".
@@ -128,6 +132,22 @@ bool g_fx_boost_auto = true;
 // RCAS sharpening strength applied after DLSS / FSR (0 = off), see "TryDrawDLSS()"
 float g_rcas_sharpness = 0.f;
 constexpr float default_rcas_sharpness = 0.f;
+
+// Render scale (the "Render Scale (%)" setting, 100 = off), for DLSS / FSR only: while SR draws, everything before the upscaler (the scene, the AO chain) renders in the top left
+// g_render_width x g_render_height of the output size textures, and the upscaler takes it to the output size. Decided in "OnPresent()" for the next frame.
+constexpr int min_render_scale_percent = 50;
+constexpr int default_render_scale_percent = 100;
+int g_render_scale_percent = default_render_scale_percent;
+bool g_render_scale_active = false;
+UINT g_render_width = 0;
+UINT g_render_height = 0;
+float g_render_scale_x = 1.f; // render / output
+float g_render_scale_y = 1.f;
+// True from "OnPresent()" until DLSS has run (or tried to) this frame: the draws before it are at the render size
+bool g_pre_upscaler_phase = false;
+// Counters (frame / last frame, see "OnPresent()"): scene draws, and depth only scene draws (no colour target), drawn with the render size viewport
+uint32_t g_rs_scene_draws_shrunk_frame = 0, g_rs_scene_draws_shrunk = 0;
+uint32_t g_rs_depth_only_shrunk_frame = 0, g_rs_depth_only_shrunk = 0;
 
 // Settings menu: show technical tooltips instead of the short ones
 bool g_enthusiast_tooltips = false;
@@ -279,6 +299,7 @@ public:
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
       // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
+      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}});
       Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
       Mcp::RegisterCounters({{"lightcap.patched_shaders", &BatmanLightCap::g_patched_shaders}});
@@ -794,8 +815,8 @@ public:
 
       // The depth of this frame's scene draws (see "OnDrawOrDispatchBatman()")
       ComPtr<ID3D11Texture2D> depth_texture;
-      if (game_device_data.scene_depth_resource)
-         game_device_data.scene_depth_resource->QueryInterface(IID_PPV_ARGS(depth_texture.put()));
+      if (game_device_data.scene_depth_frame_resource)
+         game_device_data.scene_depth_frame_resource->QueryInterface(IID_PPV_ARGS(depth_texture.put()));
       if (!depth_texture)
          return false;
 
@@ -836,20 +857,28 @@ public:
             return fail();
       }
 
-      const bool reset = game_device_data.dlss_reset || game_device_data.dlss_output_width != scene_desc.Width || game_device_data.dlss_output_height != scene_desc.Height || game_device_data.dlss_sr_type != device_data.sr_type;
+      // The depth stays for the next frames: the render scale shrinks the depth only draws that bind it before this frame's scene draws (see "OnDrawOrDispatchBatman()")
+      game_device_data.scene_depth_resource = game_device_data.scene_depth_frame_resource;
+
+      // The scene's size: the render size while the render scale is active (see "OnPresent()"), else the output size. The textures stay at the output size.
+      const bool render_scale_active = g_render_scale_active;
+      const UINT render_width = render_scale_active ? (std::min)(g_render_width, scene_desc.Width) : scene_desc.Width;
+      const UINT render_height = render_scale_active ? (std::min)(g_render_height, scene_desc.Height) : scene_desc.Height;
+
+      const bool reset = game_device_data.dlss_reset || game_device_data.dlss_output_width != scene_desc.Width || game_device_data.dlss_output_height != scene_desc.Height || game_device_data.dlss_sr_type != device_data.sr_type || game_device_data.dlss_render_width != render_width || game_device_data.dlss_render_height != render_height;
 
       SR::SettingsData settings_data;
       settings_data.output_width = scene_desc.Width;
       settings_data.output_height = scene_desc.Height;
-      settings_data.render_width = scene_desc.Width;
-      settings_data.render_height = scene_desc.Height;
+      settings_data.render_width = render_width;
+      settings_data.render_height = render_height;
       settings_data.hdr = true;
       settings_data.inverted_depth = true; // Reversed Z (depth func GREATER_EQUAL)
       settings_data.mvs_jittered = g_dlss_mvs_jittered;
       settings_data.auto_exposure = device_data.sr_type == SR::Type::DLSS; // FSR's auto exposure dimmed its output by ~13% (measured); the game has no exposure, so FSR uses exposure 1
       // The motion vectors are the UV space delta from the current to the previous position: pixels = mv * size. Positive, unless the dev toggles flip them
-      settings_data.mvs_x_scale = g_dlss_mv_flip_x ? -float(scene_desc.Width) : float(scene_desc.Width);
-      settings_data.mvs_y_scale = g_dlss_mv_flip_y ? -float(scene_desc.Height) : float(scene_desc.Height);
+      settings_data.mvs_x_scale = g_dlss_mv_flip_x ? -float(render_width) : float(render_width);
+      settings_data.mvs_y_scale = g_dlss_mv_flip_y ? -float(render_height) : float(render_height);
       settings_data.render_preset = dlss_render_preset;
       sr_implementation->UpdateSettings(sr_instance_data, native_device_context, settings_data);
 
@@ -861,7 +890,7 @@ public:
       // The motion vectors' sentinel pixels (no scene draw wrote them) are filled from the scene depth first, so DLSS never reads the sentinel
       const auto fill_shader_it = device_data.native_compute_shaders.find(BatmanMotionVectors::kFillShaderName);
       ID3D11ComputeShader* const fill_shader = fill_shader_it != device_data.native_compute_shaders.end() ? fill_shader_it->second.get() : nullptr;
-      if (!BatmanMotionVectors::Fill(native_device, native_device_context, game_device_data.batman_mv, depth_texture.get(), fill_shader, output_width, output_height))
+      if (!BatmanMotionVectors::Fill(native_device, native_device_context, game_device_data.batman_mv, depth_texture.get(), fill_shader, render_width, render_height))
       {
          draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
          compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
@@ -875,6 +904,8 @@ public:
       draw_data.output_color = game_device_data.dlss_output_texture.get();
       draw_data.motion_vectors = game_device_data.batman_mv.texture.get();
       draw_data.depth_buffer = depth_texture.get();
+      draw_data.render_width = render_width; // FSR doesn't default these to the settings'
+      draw_data.render_height = render_height;
       draw_data.pre_exposure = 0.f;
       draw_data.jitter_x = g_dlss_jitter_x;
       draw_data.jitter_y = g_dlss_jitter_y;
@@ -922,6 +953,8 @@ public:
       game_device_data.dlss_reset = false;
       game_device_data.dlss_output_width = scene_desc.Width;
       game_device_data.dlss_output_height = scene_desc.Height;
+      game_device_data.dlss_render_width = render_width;
+      game_device_data.dlss_render_height = render_height;
       game_device_data.dlss_sr_type = device_data.sr_type;
       device_data.has_drawn_sr = true;
       game_device_data.dlss_scene_frame = true;
@@ -957,14 +990,35 @@ public:
       ComPtr<ID3D11Resource> scene_depth;
       const bool scene_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
       if (scene_draw)
-         game_device_data.scene_depth_resource = scene_depth;
+         game_device_data.scene_depth_frame_resource = scene_depth;
+
+      // Render scale: before the upscaler, the scene draws (and the depth only ones, which have no colour target but write the scene depth) draw in the top left render size
+      bool depth_only_draw = false;
+      if (is_draw && g_render_scale_active && g_pre_upscaler_phase && !scene_draw && game_device_data.scene_depth_resource)
+      {
+         const BatmanMotionVectors::NativeTargets& targets = draw_targets.Targets(native_device_context);
+         if (targets.dsv && !targets.rtvs[0])
+         {
+            ComPtr<ID3D11Resource> dsv_resource;
+            targets.dsv->GetResource(dsv_resource.put());
+            depth_only_draw = dsv_resource.get() == game_device_data.scene_depth_resource.get();
+         }
+      }
+      const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw);
+      if (apply_render_scale)
+      {
+         if (scene_draw)
+            g_rs_scene_draws_shrunk_frame++;
+         else
+            g_rs_depth_only_shrunk_frame++;
+      }
 
       // DLSS jitter: the scene draws are shifted by this frame's sub-pixel jitter (see "OnPresent()"), the motion vector draw included
       const bool apply_jitter = scene_draw && (g_dlss_jitter_x != 0.f || g_dlss_jitter_y != 0.f);
       D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
       UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
       bool jittered = false;
-      if (apply_jitter)
+      if (apply_jitter || apply_render_scale)
       {
          native_device_context->RSGetViewports(&viewport_count, viewports);
          if (viewport_count > 0)
@@ -973,8 +1027,18 @@ public:
             for (UINT i = 0; i < viewport_count; i++)
             {
                modified_viewports[i] = viewports[i];
-               modified_viewports[i].TopLeftX += g_dlss_jitter_x;
-               modified_viewports[i].TopLeftY += g_dlss_jitter_y;
+               if (apply_render_scale)
+               {
+                  modified_viewports[i].TopLeftX = 0.f;
+                  modified_viewports[i].TopLeftY = 0.f;
+                  modified_viewports[i].Width = float(g_render_width);
+                  modified_viewports[i].Height = float(g_render_height);
+               }
+               if (apply_jitter)
+               {
+                  modified_viewports[i].TopLeftX += g_dlss_jitter_x;
+                  modified_viewports[i].TopLeftY += g_dlss_jitter_y;
+               }
             }
             native_device_context->RSSetViewports(viewport_count, modified_viewports);
             jittered = true;
@@ -1026,6 +1090,7 @@ public:
          game_device_data.dlss_tried_frame = true;
          device_data.taa_detected = true; // The overlay's SR tick: the anti-aliasing that DLSS replaces runs
          TryDrawDLSS(native_device, native_device_context, device_data, game_device_data);
+         g_pre_upscaler_phase = false; // The draws after this are at the output size (DLSS ran, or the frame stays as it is)
       }
 
       // DLSS replaced the anti-aliasing this frame: the SMAA edge and weight passes are cancelled. The neighborhood blend (0xA2F34C2E, which also starts the UI phase,
@@ -1111,7 +1176,7 @@ public:
       BatmanPerf::OnPresent();
       auto& game_device_data = GetGameDeviceData(device_data);
       BatmanMotionVectors::OnPresent(game_device_data.batman_mv);
-      game_device_data.scene_depth_resource.reset();
+      game_device_data.scene_depth_frame_resource.reset();
       game_device_data.dlss_scene_frame = false;
       game_device_data.dlss_tried_frame = false;
       game_device_data.ui_phase = false;
@@ -1140,8 +1205,50 @@ public:
       }
       cb_luma_global_settings.GameSettings.SRJitterX = g_dlss_jitter_x;
       cb_luma_global_settings.GameSettings.SRJitterY = g_dlss_jitter_y;
-      device_data.render_resolution.x = device_data.output_resolution.x;
-      device_data.render_resolution.y = device_data.output_resolution.y;
+
+      // The kept scene depth is dropped on a size change (resize)
+      if (game_device_data.scene_depth_resource)
+      {
+         ComPtr<ID3D11Texture2D> kept_depth;
+         D3D11_TEXTURE2D_DESC kept_desc = {};
+         if (SUCCEEDED(game_device_data.scene_depth_resource->QueryInterface(IID_PPV_ARGS(kept_depth.put()))))
+            kept_depth->GetDesc(&kept_desc);
+         if (kept_desc.Width != UINT(device_data.output_resolution.x + 0.5f) || kept_desc.Height != UINT(device_data.output_resolution.y + 0.5f))
+            game_device_data.scene_depth_resource.reset();
+      }
+
+      // Render scale for the next frame's draws (like the jitter): active only if SR (DLSS / FSR) drew this frame and the scale is below 100%
+      const float output_width = device_data.output_resolution.x;
+      const float output_height = device_data.output_resolution.y;
+      const bool render_scale_active = sr_drawn && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR || sr_type == SR::Type::FSR_4) && g_render_scale_percent < default_render_scale_percent && output_width >= 1.f && output_height >= 1.f;
+      UINT render_width = output_width >= 1.f ? UINT(output_width + 0.5f) : 1u;
+      UINT render_height = output_height >= 1.f ? UINT(output_height + 0.5f) : 1u;
+      if (render_scale_active)
+      {
+         const float scale = float(g_render_scale_percent) / 100.f;
+         render_width = (std::max)(1u, UINT(std::round(output_width * scale)));
+         render_height = (std::max)(1u, UINT(std::round(output_height * scale)));
+      }
+      g_render_scale_active = render_scale_active;
+      g_render_width = render_width;
+      g_render_height = render_height;
+      g_render_scale_x = render_scale_active ? float(render_width) / output_width : 1.f;
+      g_render_scale_y = render_scale_active ? float(render_height) / output_height : 1.f;
+      g_pre_upscaler_phase = true;
+      g_rs_scene_draws_shrunk = g_rs_scene_draws_shrunk_frame;
+      g_rs_scene_draws_shrunk_frame = 0;
+      g_rs_depth_only_shrunk = g_rs_depth_only_shrunk_frame;
+      g_rs_depth_only_shrunk_frame = 0;
+      device_data.render_resolution.x = float(render_width);
+      device_data.render_resolution.y = float(render_height);
+
+      // Mip bias for the lower render resolution, picked up by the samplers as the game binds them
+      const float mip_lod_bias = render_scale_active ? SR::GetMipLODBias(sr_type, float(render_height), output_height) : 0.f;
+      if (device_data.texture_mip_lod_bias_offset != mip_lod_bias)
+      {
+         const std::unique_lock lock(s_mutex_samplers);
+         device_data.texture_mip_lod_bias_offset = mip_lod_bias;
+      }
 
       // Lets the shaders know SR engaged this frame (like Just Cause 3)
       cb_luma_global_settings.SRType = sr_drawn ? static_cast<uint32_t>(sr_type) + 1 : 0;
@@ -1215,6 +1322,8 @@ public:
       reshade::get_config_value(runtime, NAME, "Dithering", cb_luma_global_settings.GameSettings.Dithering);
       reshade::get_config_value(runtime, NAME, "SDRTonemap", cb_luma_global_settings.GameSettings.SDRTonemap);
       reshade::get_config_value(runtime, NAME, "RCASSharpness", g_rcas_sharpness);
+      reshade::get_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
+      g_render_scale_percent = std::clamp(g_render_scale_percent, min_render_scale_percent, default_render_scale_percent);
       reshade::get_config_value(runtime, NAME, "EnthusiastTooltips", g_enthusiast_tooltips);
    }
 
@@ -1474,6 +1583,19 @@ public:
          "SDR only. Runs the unclipped HDR tonemap path, then a per channel C-infinity rolloff to SDR white in the final pass (identity up to 0.8). Off = the original hard clip. Default off.");
       if (DrawResetButton(cb_luma_global_settings.GameSettings.SDRTonemap, default_luma_global_game_settings.SDRTonemap, "SDRTonemap", runtime))
          device_data.cb_luma_global_settings_dirty = true;
+      ImGui::EndDisabled();
+
+      // Render scale: the scene renders at this percentage of the output size, DLSS / FSR take it to the output size
+      ImGui::SeparatorText("Render Scale");
+      const bool render_scale_available = device_data.sr_type == SR::Type::DLSS || device_data.sr_type == SR::Type::FSR || device_data.sr_type == SR::Type::FSR_4;
+      if (!render_scale_available)
+         ImGui::TextDisabled("%s", "Off: select DLSS or FSR in Super Resolution (above).");
+      ImGui::BeginDisabled(!render_scale_available);
+      if (ImGui::SliderInt("Render Scale (%)##RenderScale", &g_render_scale_percent, min_render_scale_percent, default_render_scale_percent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+         reshade::set_config_value(runtime, NAME, "RenderScale", g_render_scale_percent);
+      tooltip("Renders the 3D scene at this percentage of your resolution, then DLSS or FSR upscales it. Post-processing, bloom and UI stay at full resolution. 100% is native, 67% is about Quality, 50% is about Performance.",
+         "Renders the scene (and its ambient occlusion) at this percentage of the output size before DLSS/FSR upscaling. Post-processing, bloom and UI stay at full resolution. 100% is native (DLAA), 67% about Quality, 50% about Performance. Below 100% adds a negative texture mip bias.");
+      DrawResetButton(g_render_scale_percent, default_render_scale_percent, "RenderScale", runtime);
       ImGui::EndDisabled();
 
       // Sharpening
