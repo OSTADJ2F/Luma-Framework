@@ -92,7 +92,14 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Resource> scene_depth_frame_resource;
    // The colour target (RT0) of this frame's scene draws: the draws into it that aren't scene draws (see "IsSceneSprite()") are scene geometry too. Reset in "OnPresent()".
    ComPtr<ID3D11Resource> scene_color_frame_resource;
-   // The scene depth DLSS used (kept across frames, so the render scale knows it before this frame's first scene draw: the depth only prepass shrinks with it). Dropped on a size change.
+   // The depth of the last scene shaped draw of this frame whatever its view (the fallback of "scene_depth_frame_resource", see "OnDrawOrDispatchBatman()"). Reset in "OnPresent()".
+   ComPtr<ID3D11Resource> scene_depth_any_frame;
+   // The depth of the last off-screen view's scene shaped draw of this frame (a view that isn't the main one, see "scene_depth_resource"). Reset in "OnPresent()".
+   ComPtr<ID3D11Resource> scene_depth_offscreen_frame;
+   // Render scale, the AO chain: whether the chain that is running (started by its linear depth pass 0x218F07A1) reads the main view's depth. The chain of another view stays vanilla.
+   bool ao_chain_main = true;
+   // The MAIN view's depth (the one DLSS used, kept across frames, so the render scale knows it before this frame's first scene draw: the depth only prepass shrinks with it, and the draws that bind another depth
+   // (an off-screen view like a monitor texture, drawn at the output size too) are left vanilla). Dropped on a size change.
    ComPtr<ID3D11Resource> scene_depth_resource;
 
    // "IsBackBuffer()": the last resource tested (raw, identity only) and its answer. Reset in "OnPresent()".
@@ -188,6 +195,8 @@ uint32_t g_rs_unknown_prepasses_frame = 0, g_rs_unknown_prepasses = 0;
 // Counters: pre-upscaler draws into an output size colour target that aren't scene / depth only / AO draws (they'd draw full size over the sub-rect), and AO chain draws whose replacement didn't run (kept at full size)
 uint32_t g_rs_unknown_scene_rt_draws_frame = 0, g_rs_unknown_scene_rt_draws = 0;
 uint32_t g_rs_ao_not_replaced_frame = 0, g_rs_ao_not_replaced = 0;
+// Counter: scene shaped draws (output size colour target with depth test) of another view than the main one (e.g. a monitor texture): no render scale, jitter or motion vectors for them
+uint32_t g_rs_offscreen_view_draws_frame = 0, g_rs_offscreen_view_draws = 0;
 // Set when the upscaler failed to draw while the render scale was active (that frame was shown shrunk): the scale then stays off, so a failure that only happens at the render size doesn't flicker.
 // Cleared when the render scale percent or the SR type changes (see "OnPresent()").
 bool g_render_scale_blocked = false;
@@ -223,6 +232,9 @@ constexpr uint32_t kLightGridComputeShaders[] = {0x1FCA3812};
 constexpr UINT kLightGridInvSizeRow = 7;
 // Counter: light grid dispatches that ran with the render size (per frame, see "OnPresent()")
 uint32_t g_rs_light_grid_patched_frame = 0, g_rs_light_grid_patched = 0;
+// Light grid dispatches of the pre-upscaler phase (counted with the render scale off too): this frame's, and last frame's. The grid of the main view is the LAST one (the off-screen views, e.g. a
+// monitor texture, are rendered before the main scene), so with last frame's count known only the dispatch of that index is patched. Unknown (0): every dispatch is.
+uint32_t g_light_grid_dispatches_frame = 0, g_light_grid_dispatches_last = 0;
 
 // The mod's per thread buffers of a constant row patch (no lock, created outside of any lock, not captured by the handlers)
 struct RowPatchBuffers
@@ -554,7 +566,7 @@ public:
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
       // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
       Mcp::RegisterCounters({{"tex.samplers_replaced", &BatmanTexFilter::g_samplers_replaced}, {"tex.biased_draws", &BatmanTexFilter::g_biased_draws}});
-      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.sprites_shrunk", &g_rs_sprites_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}, {"rs.unknown_scene_rt_draws", &g_rs_unknown_scene_rt_draws}, {"rs.ao_not_replaced", &g_rs_ao_not_replaced}, {"rs.light_grid_patched", &g_rs_light_grid_patched}, {"rs.prepass_family_shaders", &BatmanMotionVectors::g_prepass_family_shaders}, {"rs.prepass_patched_draws", &g_rs_prepass_patched}});
+      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.sprites_shrunk", &g_rs_sprites_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}, {"rs.unknown_scene_rt_draws", &g_rs_unknown_scene_rt_draws}, {"rs.ao_not_replaced", &g_rs_ao_not_replaced}, {"rs.light_grid_patched", &g_rs_light_grid_patched}, {"rs.prepass_family_shaders", &BatmanMotionVectors::g_prepass_family_shaders}, {"rs.prepass_patched_draws", &g_rs_prepass_patched}, {"rs.offscreen_view_draws", &g_rs_offscreen_view_draws}});
       Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
       Mcp::RegisterCounters({{"lightcap.patched_shaders", &BatmanLightCap::g_patched_shaders}});
@@ -1338,8 +1350,12 @@ public:
 
       // The depth of this frame's scene draws (see "OnDrawOrDispatchBatman()")
       ComPtr<ID3D11Texture2D> depth_texture;
-      if (game_device_data.scene_depth_frame_resource)
-         game_device_data.scene_depth_frame_resource->QueryInterface(IID_PPV_ARGS(depth_texture.put()));
+      // (the main view's; when no scene draw bound the kept main depth, the last scene draw's of any view: the main view changed its depth)
+      {
+         ID3D11Resource* const frame_depth = game_device_data.scene_depth_frame_resource ? game_device_data.scene_depth_frame_resource.get() : game_device_data.scene_depth_any_frame.get();
+         if (frame_depth)
+            frame_depth->QueryInterface(IID_PPV_ARGS(depth_texture.put()));
+      }
       fail_reason = "scene depth not found";
       if (!depth_texture)
          return false;
@@ -1383,7 +1399,7 @@ public:
       }
 
       // The depth stays for the next frames: the render scale shrinks the depth only draws that bind it before this frame's scene draws (see "OnDrawOrDispatchBatman()")
-      game_device_data.scene_depth_resource = game_device_data.scene_depth_frame_resource;
+      game_device_data.scene_depth_resource = game_device_data.scene_depth_frame_resource ? game_device_data.scene_depth_frame_resource : game_device_data.scene_depth_any_frame;
 
       // The scene's size: the render size while the render scale is active (see "OnPresent()"), else the output size. The textures stay at the output size.
       const bool render_scale_active = g_render_scale_active;
@@ -1512,17 +1528,33 @@ public:
       t_ao_uv_max[0] = t_ao_uv_max[1] = kRenderUVNoClamp;
       const bool is_graphics_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
       const bool render_scale_pre_upscaler = g_render_scale_active && g_pre_upscaler_phase;
-      // Anisotropic filtering and the render scale's mip bias on the pixel shader samplers (the bias only before the upscaler)
+      // The main view: the render scale (viewport, jitter, motion vectors, constants rewrites, mip bias) only touches the draws of the view DLSS upscales. A draw that binds another depth buffer than the
+      // main view's (known from the last frame, see "scene_depth_resource") belongs to another view (a monitor texture, a shadow map, ...): it stays vanilla. Draws without a depth buffer (the fullscreen passes) and an unknown main depth count as main.
+      bool main_view_dsv = true;
+      if (is_graphics_draw && game_device_data.scene_depth_resource)
+      {
+         const BatmanMotionVectors::NativeTargets& dsv_targets = draw_targets.Targets(native_device_context);
+         if (dsv_targets.dsv)
+         {
+            ComPtr<ID3D11Resource> dsv_resource;
+            dsv_targets.dsv->GetResource(dsv_resource.put());
+            main_view_dsv = dsv_resource.get() == game_device_data.scene_depth_resource.get();
+         }
+      }
+      // Anisotropic filtering and the render scale's mip bias on the pixel shader samplers (the bias only before the upscaler, and only for the main view)
       if (is_graphics_draw && (stages & reshade::api::shader_stage::pixel) != 0 && !BatmanMotionVectors::g_creating_own_objects)
-         BatmanTexFilter::Apply(native_device, native_device_context, game_device_data.tex_filter, render_scale_pre_upscaler ? BatmanTexFilter::g_mip_bias : 0.f);
+         BatmanTexFilter::Apply(native_device, native_device_context, game_device_data.tex_filter, render_scale_pre_upscaler && main_view_dsv ? BatmanTexFilter::g_mip_bias : 0.f);
       // Render scale: the light grid builder runs with the render size constants (see "DispatchLightGridAtRenderSize()")
-      if (original_draw_dispatch_func && render_scale_pre_upscaler && (stages & reshade::api::shader_stage::compute) != 0)
+      if (original_draw_dispatch_func && g_pre_upscaler_phase && (stages & reshade::api::shader_stage::compute) != 0)
       {
          for (const uint32_t hash : kLightGridComputeShaders)
          {
             if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::compute))
             {
-               if (DispatchLightGridAtRenderSize(native_device, native_device_context, g_render_width, g_render_height, *original_draw_dispatch_func))
+               // Only the main view's grid (the last one of the frame, by last frame's count) runs at the render size
+               const uint32_t grid_index = g_light_grid_dispatches_frame++;
+               const bool main_view_grid = g_light_grid_dispatches_last == 0 || grid_index + 1 == g_light_grid_dispatches_last;
+               if (render_scale_pre_upscaler && main_view_grid && DispatchLightGridAtRenderSize(native_device, native_device_context, g_render_width, g_render_height, *original_draw_dispatch_func))
                   return DrawOrDispatchOverrideType::Replaced;
                break;
             }
@@ -1563,7 +1595,15 @@ public:
                source_texture->GetDesc(&source_desc);
             ao_viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             native_device_context->RSGetViewports(&ao_viewport_count, ao_viewports);
-            if (source_desc.Width > 0 && source_desc.Height > 0 && ao_viewport_count > 0 && ao_viewports[0].Width >= 1.f && ao_viewports[0].Height >= 1.f)
+            // The chain starts with the linear depth pass: it reads the scene depth, whose identity says whose chain it is (the passes after it follow). Another view's chain stays vanilla.
+            if (ao_hash == 0x218F07A1)
+               game_device_data.ao_chain_main = !source_resource || !game_device_data.scene_depth_offscreen_frame || source_resource.get() != game_device_data.scene_depth_offscreen_frame.get();
+            if (!game_device_data.ao_chain_main)
+            {
+               g_rs_offscreen_view_draws_frame++;
+               ao_viewport_count = 0;
+            }
+            else if (source_desc.Width > 0 && source_desc.Height > 0 && ao_viewport_count > 0 && ao_viewports[0].Width >= 1.f && ao_viewports[0].Height >= 1.f)
             {
                const UINT scaled_width = RenderScaledExtent(UINT(ao_viewports[0].Width), g_render_scale_x);
                const UINT scaled_height = RenderScaledExtent(UINT(ao_viewports[0].Height), g_render_scale_y);
@@ -1608,7 +1648,7 @@ public:
 
       // The depth + normals prepass family (see "PrepassConstantsScope"): a scene draw (the scene viewport and jitter below), its PS reads the constants of the render size
       std::optional<PrepassConstantsScope> prepass_constants;
-      if (is_graphics_draw && render_scale_pre_upscaler && g_render_width > 0 && g_render_height > 0 && BatmanMotionVectors::IsPrepassFamily(game_device_data.batman_mv, cmd_list_data.pipeline_state_original_pixel_shader.handle))
+      if (is_graphics_draw && render_scale_pre_upscaler && main_view_dsv && g_render_width > 0 && g_render_height > 0 && BatmanMotionVectors::IsPrepassFamily(game_device_data.batman_mv, cmd_list_data.pipeline_state_original_pixel_shader.handle))
       {
          prepass_constants.emplace(native_device, native_device_context, g_render_width, g_render_height);
          if (!prepass_constants->bound)
@@ -1638,7 +1678,17 @@ public:
       // Scene draws (the same target test as the motion vector draws, see "IsSceneDraw()" in "motion_vectors.h"): the scene's depth is remembered for DLSS
       const bool is_draw = is_graphics_draw;
       ComPtr<ID3D11Resource> scene_depth;
-      const bool scene_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
+      const bool scene_shaped_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
+      if (scene_shaped_draw)
+         game_device_data.scene_depth_any_frame = scene_depth;
+      // Only the main view's scene draws are scene draws (see "main_view_dsv"): the same shaped draws of another view are counted and left vanilla (no viewport shrink, jitter or motion vectors:
+      // the upscaler only reconstructs the main view, so a jitter on e.g. a monitor texture would only shimmer)
+      const bool scene_draw = scene_shaped_draw && (!game_device_data.scene_depth_resource || scene_depth.get() == game_device_data.scene_depth_resource.get());
+      const bool offscreen_view_draw = scene_shaped_draw && !scene_draw;
+      if (offscreen_view_draw)
+         game_device_data.scene_depth_offscreen_frame = scene_depth;
+      if (offscreen_view_draw && g_pre_upscaler_phase)
+         g_rs_offscreen_view_draws_frame++;
       if (scene_draw)
          game_device_data.scene_depth_frame_resource = scene_depth;
 
@@ -1666,7 +1716,7 @@ public:
       }
       const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw || scene_sprite_draw);
       // An unknown pre-upscaler pass: drawn into a target that isn't the output's size, and not a pass above. At full size it would cover the sub-rect (a dev counter and a one time log)
-      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw && !scene_sprite_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
+      if (is_draw && render_scale_pre_upscaler && !scene_draw && !offscreen_view_draw && !depth_only_draw && !scene_sprite_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel) && !original_shader_hashes.Contains(0x1AD1137A, reshade::api::shader_stage::pixel))
       {
          const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
          if (color_desc && (color_desc->Width != UINT(device_data.output_resolution.x + 0.5f) || color_desc->Height != UINT(device_data.output_resolution.y + 0.5f)))
@@ -1726,7 +1776,7 @@ public:
 
       bool replaced = false;
       // Motion vectors: the scene draw is drawn again with the motion vector shaders (b9 stays zero: the motion vectors are unjittered)
-      if (is_draw)
+      if (is_draw && !offscreen_view_draw)
       {
          const BatmanPerf::Scope perf(BatmanPerf::MotionVectors);
          if (BatmanMotionVectors::TryDraw(native_device, native_device_context, cmd_list_data, device_data, draw_targets, game_device_data.batman_mv, game_device_data.skinned_previous, original_shader_hashes, original_draw_dispatch_func))
@@ -1876,7 +1926,13 @@ public:
       BatmanPerf::OnPresent();
       auto& game_device_data = GetGameDeviceData(device_data);
       BatmanMotionVectors::OnPresent(game_device_data.batman_mv);
+      // The main depth is lost track of if no scene draw of this frame bound it while others did (the main view changed its depth buffer): the next frame starts from the last scene draw's depth again
+      if (game_device_data.scene_depth_resource && !game_device_data.scene_depth_frame_resource && game_device_data.scene_depth_any_frame)
+         game_device_data.scene_depth_resource = game_device_data.scene_depth_any_frame;
       game_device_data.scene_depth_frame_resource.reset();
+      game_device_data.scene_depth_any_frame.reset();
+      game_device_data.scene_depth_offscreen_frame.reset();
+      game_device_data.ao_chain_main = true;
       game_device_data.scene_color_frame_resource.reset();
       game_device_data.dlss_scene_frame = false;
       game_device_data.dlss_tried_frame = false;
@@ -1950,6 +2006,10 @@ public:
       g_render_scale_x = render_scale_active ? float(render_width) / output_width : 1.f;
       g_render_scale_y = render_scale_active ? float(render_height) / output_height : 1.f;
       g_pre_upscaler_phase = true;
+      g_light_grid_dispatches_last = g_light_grid_dispatches_frame;
+      g_light_grid_dispatches_frame = 0;
+      g_rs_offscreen_view_draws = g_rs_offscreen_view_draws_frame;
+      g_rs_offscreen_view_draws_frame = 0;
       g_rs_scene_draws_shrunk = g_rs_scene_draws_shrunk_frame;
       g_rs_scene_draws_shrunk_frame = 0;
       g_rs_depth_only_shrunk = g_rs_depth_only_shrunk_frame;
