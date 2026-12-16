@@ -196,7 +196,7 @@ inline UINT RenderScaledExtent(UINT full, float scale)
 // The game's ambient occlusion chain (see "Shaders/Batman The Telltale Series/AO_*.hlsl"): every pass is a fullscreen pass addressing its textures by 0-1 coordinates of the
 // target, so before the upscaler it draws in the render size sub-rect and its shader scales its reads (LumaData.GameData.RenderUVScale / RenderUVMax, set per draw).
 // 0x1AD1137A is also the depth of field's downsample after the upscaler: only its draws before the upscaler are scaled. Season 2 has its own blurs (0xA98BCDD8, 0x1CB820FD).
-constexpr uint32_t kAOPixelShaders[] = {0x218F07A1, 0x313E3495, 0x7779334E, 0x23C4C3C6, 0xDB98E602, 0x1AD1137A, 0xC2F42A51, 0xAEC16EDD, 0x599DE4AE, 0xA98BCDD8, 0x1CB820FD};
+constexpr uint32_t kAOPixelShaders[] = {0x218F07A1, 0x313E3495, 0x7779334E, 0xDB98E602, 0x1AD1137A, 0xC2F42A51, 0xAEC16EDD, 0x599DE4AE, 0xA98BCDD8, 0x1CB820FD};
 // The last pass of the chain, the vertical blur (taps along y, see the disassembly): its viewport is 1 texel bigger each way, so the lit shaders' bilinear reads at the sub-rect's edge find defined values
 constexpr uint32_t kAOLastPixelShaders[] = {0x599DE4AE, 0x1CB820FD};
 // This draw's values for the shaders above (thread local: set in "OnDrawOrDispatchBatman()", read by "UpdateLumaInstanceDataCB()" of the same draw on the same thread)
@@ -1348,8 +1348,7 @@ public:
                source_texture->GetDesc(&source_desc);
             ao_viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             native_device_context->RSGetViewports(&ao_viewport_count, ao_viewports);
-            const bool reads_no_texture = ao_hash == 0x23C4C3C6; // The view ray pass (position math only): no source, its UV max stays unused
-            if ((reads_no_texture || (source_desc.Width > 0 && source_desc.Height > 0)) && ao_viewport_count > 0 && ao_viewports[0].Width >= 1.f && ao_viewports[0].Height >= 1.f)
+            if (source_desc.Width > 0 && source_desc.Height > 0 && ao_viewport_count > 0 && ao_viewports[0].Width >= 1.f && ao_viewports[0].Height >= 1.f)
             {
                const UINT scaled_width = RenderScaledExtent(UINT(ao_viewports[0].Width), g_render_scale_x);
                const UINT scaled_height = RenderScaledExtent(UINT(ao_viewports[0].Height), g_render_scale_y);
@@ -1364,7 +1363,7 @@ public:
                const float drawn_height = (std::min)(ao_viewports[0].Height, float(scaled_height + guard));
                t_ao_uv_scale[0] = drawn_width / ao_viewports[0].Width;
                t_ao_uv_scale[1] = drawn_height / ao_viewports[0].Height;
-               if (source_desc.Width > 0 && source_desc.Height > 0 && !reads_no_texture)
+               if (source_desc.Width > 0 && source_desc.Height > 0)
                {
                   t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, g_render_scale_x)) - 0.5f) / float(source_desc.Width);
                   t_ao_uv_max[1] = (float(RenderScaledExtent(source_desc.Height, g_render_scale_y)) - 0.5f) / float(source_desc.Height);
@@ -1387,6 +1386,13 @@ public:
             else
                BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale, AO pass 0x{:08X} left at full size (no source or viewport)", ao_hash));
          }
+      }
+
+      // The depth + normals prepass (0x23C4C3C6) is a scene draw: it takes the scene viewport and jitter below, its shader divides its NDC by the viewport's ratio
+      if (is_graphics_draw && render_scale_pre_upscaler && original_shader_hashes.Contains(0x23C4C3C6, reshade::api::shader_stage::pixel))
+      {
+         t_ao_uv_scale[0] = g_render_scale_x;
+         t_ao_uv_scale[1] = g_render_scale_y;
       }
 
       // Replaced shaders drawn by the mod itself (jitter, motion vectors) skip the core's cbuffer update: set Luma's cbuffers here (per draw LumaData, e.g. "SkyExpand")
@@ -1427,7 +1433,7 @@ public:
       }
       const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw);
       // An unknown pre-upscaler pass: drawn into a target that isn't the output's size, and not a pass above. At full size it would cover the sub-rect (a dev counter and a one time log)
-      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw)
+      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel))
       {
          const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
          if (color_desc && (color_desc->Width != UINT(device_data.output_resolution.x + 0.5f) || color_desc->Height != UINT(device_data.output_resolution.y + 0.5f)))

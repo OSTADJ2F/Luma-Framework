@@ -1,4 +1,4 @@
-// Batman The Telltale Series - game AO, view ray / texcoord pass 0x23C4C3C6.
+// Batman The Telltale Series - depth + normals prepass (scene geometry, depth EQUAL later) 0x23C4C3C6.
 // Faithful translation of the dump (verified with RENDER_SCALE_PATCH 0). Writes its texcoord and the screen position's offset from the view ray (NDC from SV_Position and 1 / viewport).
 // Render scale (RENDER_SCALE_PATCH 1): it draws in the top left, SV_Position * (1 / full viewport) only spans the sub-rect, so the NDC is divided by the scale to span the whole screen
 // (the same picture as the vanilla one at the render size). No texture reads.
