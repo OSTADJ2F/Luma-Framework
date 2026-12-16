@@ -37,6 +37,21 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
+
+// Render scale: one render size buffer stretched to full size after the upscaler (see "StretchRenderScaleBuffers()"): the original, its output view, and a cached same size copy
+// (SRV-bindable) the stretch reads while it writes the original.
+struct RenderScaleStretchBuffer
+{
+   ComPtr<ID3D11Resource> source;
+   ComPtr<ID3D11RenderTargetView> rtv; // Colour buffers
+   ComPtr<ID3D11DepthStencilView> dsv; // The scene depth
+   ComPtr<ID3D11Texture2D> temp;
+   ComPtr<ID3D11ShaderResourceView> temp_srv;
+   D3D11_TEXTURE2D_DESC temp_source_desc = {};
+   DXGI_FORMAT temp_srv_format = DXGI_FORMAT_UNKNOWN;
+   bool skip_logged = false;
+};
 
 struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
 {
@@ -83,6 +98,14 @@ struct BatmanTheTelltaleSeriesGameDeviceData final : public GameDeviceData
    // The post mask composite (0xD502A098) ran this frame: the tonemap follows it
    bool mask_composite_drawn = false;
    ComPtr<ID3D11Resource> ui_scene_resource;
+
+   // Render scale: the targets (RTV0) of this frame's pre-upscaler linear depth pass (0x218F07A1) and last AO blur (packed depth / AO), captured by "OnDrawOrDispatchBatman()" for
+   // the stretch after the upscaler. Reset in "OnPresent()". The stretch's cached buffers (dropped when the render scale is off) and constants.
+   ComPtr<ID3D11RenderTargetView> rs_linear_depth_rtv;
+   ComPtr<ID3D11RenderTargetView> rs_ao_rtv;
+   RenderScaleStretchBuffer rs_stretch_linear_depth, rs_stretch_ao, rs_stretch_glow, rs_stretch_depth;
+   ComPtr<ID3D11Buffer> rs_stretch_constants;
+   ComPtr<ID3D11DepthStencilState> rs_stretch_depth_state;
 
    // The game's glow mask (PS slot 1 of the bloom prefilter draw), forwarded to the bloom composite at PS slot 5 (see "OnDrawOrDispatchBatman()"). Reset in "OnPresent()".
    ComPtr<ID3D11ShaderResourceView> emissive_mask_srv;
@@ -326,6 +349,9 @@ public:
 #endif
       // The fill of the sentinel pixels before DLSS (see "Luma_Batman_MVFill.hlsl" and "BatmanMotionVectors::Fill()")
       native_shaders_definitions.emplace(BatmanMotionVectors::kFillShaderName, ShaderDefinition{"Luma_Batman_MVFill", reshade::api::pipeline_subobject_type::compute_shader});
+      // The render scale's stretch of the render size buffers to full size after the upscaler (see "Luma_Batman_RenderScaleStretch.hlsl" and "StretchRenderScaleBuffers()")
+      native_shaders_definitions.emplace(CompileTimeStringHash("Batman Render Scale Stretch Color"), ShaderDefinition{"Luma_Batman_RenderScaleStretch", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"STRETCH_DEPTH", "0"}}});
+      native_shaders_definitions.emplace(CompileTimeStringHash("Batman Render Scale Stretch Depth"), ShaderDefinition{"Luma_Batman_RenderScaleStretch", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, nullptr, {{"STRETCH_DEPTH", "1"}}});
       // Motion vectors: the constant buffer shadows (see "constant_capture.h") and the input layouts' elements (see "motion_vectors.h"), in all builds.
       // Registered once (ReShade can init the addon more than once)
       static bool motion_vectors_registered = false;
@@ -796,6 +822,268 @@ public:
       return true;
    }
 
+   // Render scale: makes "buffer" ready to stretch: a same desc copy of "resource" (recreated when the resource's size or format change) with an SRV of "srv_format".
+   // Returns false (logged once per buffer) if the resource can't be copied and read (multisampled, array, a format without that view).
+   static bool PrepareRenderScaleStretchBuffer(ID3D11Device* native_device, ID3D11Resource* resource, DXGI_FORMAT srv_format, RenderScaleStretchBuffer& buffer, const char* name)
+   {
+      ComPtr<ID3D11Texture2D> texture;
+      if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(texture.put()))))
+         return false;
+      D3D11_TEXTURE2D_DESC desc = {};
+      texture->GetDesc(&desc);
+      auto skip = [&](const char* why)
+      {
+         buffer.temp.reset();
+         buffer.temp_srv.reset();
+         if (!std::exchange(buffer.skip_logged, true))
+            BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale, the {} buffer isn't stretched ({})", name, why));
+         return false;
+      };
+      if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1)
+         return skip("multisampled or an array");
+      if (buffer.temp && buffer.temp_srv && buffer.temp_srv_format == srv_format)
+      {
+         const D3D11_TEXTURE2D_DESC& old_desc = buffer.temp_source_desc;
+         if (old_desc.Width == desc.Width && old_desc.Height == desc.Height && old_desc.Format == desc.Format && old_desc.MipLevels == desc.MipLevels)
+            return true;
+      }
+      buffer.temp.reset();
+      buffer.temp_srv.reset();
+      D3D11_TEXTURE2D_DESC temp_desc = desc;
+      temp_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      temp_desc.MiscFlags = 0;
+      temp_desc.CPUAccessFlags = 0;
+      temp_desc.Usage = D3D11_USAGE_DEFAULT;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+      srv_desc.Format = srv_format;
+      srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv_desc.Texture2D.MostDetailedMip = 0;
+      srv_desc.Texture2D.MipLevels = 1;
+      if (FAILED(native_device->CreateTexture2D(&temp_desc, nullptr, buffer.temp.put())) || FAILED(native_device->CreateShaderResourceView(buffer.temp.get(), &srv_desc, buffer.temp_srv.put())))
+         return skip("no copy or SRV for its format");
+      buffer.temp_source_desc = desc;
+      buffer.temp_srv_format = srv_format;
+      return true;
+   }
+
+   // Render scale: after the upscaler, the render size buffers the later passes read (the bloom's glow mask, the depth of field's and the menu backdrop's linear depth and packed depth / AO,
+   // the scene depth of the 3D UI) are stretched in place from their top left sub-rect to the full texture, point sampled: each is copied to a cached temp, then a full size pass draws the temp
+   // back into it (the depth with the depth comparison "always", the stencil untouched). The sub-rect of an output size buffer is the render size, of the AO's own buffers the same ratio of its size.
+   // A buffer that can't be stretched is skipped (logged once). Runs only with the render scale active.
+   void StretchRenderScaleBuffers(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data)
+   {
+      // The draws below are not pre-upscaler ones (they must not be scaled or captured by "OnDrawOrDispatchBatman()")
+      g_pre_upscaler_phase = false;
+      ID3D11VertexShader* const copy_vs = device_data.native_vertex_shaders[CompileTimeStringHash("Copy VS")].get();
+      ID3D11PixelShader* const color_ps = device_data.native_pixel_shaders[CompileTimeStringHash("Batman Render Scale Stretch Color")].get();
+      ID3D11PixelShader* const depth_ps = device_data.native_pixel_shaders[CompileTimeStringHash("Batman Render Scale Stretch Depth")].get();
+      if (!copy_vs || !color_ps || !depth_ps || !device_data.default_blend_state)
+         return;
+      if (!game_device_data.rs_stretch_constants)
+      {
+         D3D11_BUFFER_DESC cb_desc = {};
+         cb_desc.ByteWidth = 16;
+         cb_desc.Usage = D3D11_USAGE_DEFAULT;
+         cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         if (FAILED(native_device->CreateBuffer(&cb_desc, nullptr, game_device_data.rs_stretch_constants.put())))
+            return;
+      }
+      if (!game_device_data.rs_stretch_depth_state)
+      {
+         D3D11_DEPTH_STENCIL_DESC dss_desc = {};
+         dss_desc.DepthEnable = TRUE;
+         dss_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+         dss_desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+         dss_desc.StencilEnable = FALSE;
+         if (FAILED(native_device->CreateDepthStencilState(&dss_desc, game_device_data.rs_stretch_depth_state.put())))
+            return;
+      }
+
+      struct Job
+      {
+         RenderScaleStretchBuffer* buffer;
+         ComPtr<ID3D11Resource> resource;
+         bool depth;
+      };
+      std::vector<Job> jobs;
+
+      // The colour buffers drawn on the game's own RTVs: the linear depth and the AO blur's target (their RTV format is the SRV format of the copy)
+      auto add_rtv_job = [&](ComPtr<ID3D11RenderTargetView>& rtv, RenderScaleStretchBuffer& buffer, const char* name)
+      {
+         if (!rtv)
+            return;
+         D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+         rtv->GetDesc(&rtv_desc);
+         ComPtr<ID3D11Resource> resource;
+         rtv->GetResource(resource.put());
+         ComPtr<ID3D11Texture2D> texture;
+         if (!resource || rtv_desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || FAILED(resource->QueryInterface(IID_PPV_ARGS(texture.put()))))
+            return;
+         D3D11_TEXTURE2D_DESC desc = {};
+         texture->GetDesc(&desc);
+         if (!PrepareRenderScaleStretchBuffer(native_device, resource.get(), rtv_desc.Format != DXGI_FORMAT_UNKNOWN ? rtv_desc.Format : desc.Format, buffer, name))
+            return;
+         buffer.source = resource;
+         buffer.rtv = rtv;
+         jobs.push_back({&buffer, resource, false});
+      };
+      add_rtv_job(game_device_data.rs_linear_depth_rtv, game_device_data.rs_stretch_linear_depth, "linear depth");
+      add_rtv_job(game_device_data.rs_ao_rtv, game_device_data.rs_stretch_ao, "AO");
+
+      // The glow mask: the SRV the bloom prefilter reads, drawn on through an RTV of its resource
+      if (game_device_data.emissive_mask_srv)
+      {
+         D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+         game_device_data.emissive_mask_srv->GetDesc(&srv_desc);
+         ComPtr<ID3D11Resource> resource;
+         game_device_data.emissive_mask_srv->GetResource(resource.put());
+         RenderScaleStretchBuffer& buffer = game_device_data.rs_stretch_glow;
+         if (resource && srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && PrepareRenderScaleStretchBuffer(native_device, resource.get(), srv_desc.Format, buffer, "glow mask"))
+         {
+            if (buffer.source.get() != resource.get() || !buffer.rtv)
+            {
+               buffer.rtv.reset();
+               D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+               rtv_desc.Format = srv_desc.Format;
+               rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+               if (FAILED(native_device->CreateRenderTargetView(resource.get(), &rtv_desc, buffer.rtv.put())))
+               {
+                  buffer.temp.reset();
+                  buffer.temp_srv.reset();
+                  if (!std::exchange(buffer.skip_logged, true))
+                     BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: render scale, the glow mask buffer isn't stretched (no RTV for its format)");
+               }
+            }
+            if (buffer.rtv)
+            {
+               buffer.source = resource;
+               jobs.push_back({&buffer, resource, false});
+            }
+         }
+      }
+
+      // The scene depth (this frame's, remembered above): read as depth or stencil-less colour through the copy, written through a DSV of the same family
+      if (game_device_data.scene_depth_resource)
+      {
+         ComPtr<ID3D11Texture2D> texture;
+         D3D11_TEXTURE2D_DESC desc = {};
+         if (SUCCEEDED(game_device_data.scene_depth_resource->QueryInterface(IID_PPV_ARGS(texture.put()))))
+            texture->GetDesc(&desc);
+         DXGI_FORMAT dsv_format = DXGI_FORMAT_UNKNOWN;
+         DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
+         switch (desc.Format)
+         {
+         case DXGI_FORMAT_R32G8X24_TYPELESS:
+         case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            dsv_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            srv_format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            break;
+         case DXGI_FORMAT_R24G8_TYPELESS:
+         case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            dsv_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            srv_format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            break;
+         case DXGI_FORMAT_R32_TYPELESS:
+         case DXGI_FORMAT_D32_FLOAT:
+            dsv_format = DXGI_FORMAT_D32_FLOAT;
+            srv_format = DXGI_FORMAT_R32_FLOAT;
+            break;
+         case DXGI_FORMAT_R16_TYPELESS:
+         case DXGI_FORMAT_D16_UNORM:
+            dsv_format = DXGI_FORMAT_D16_UNORM;
+            srv_format = DXGI_FORMAT_R16_UNORM;
+            break;
+         default:
+            break;
+         }
+         RenderScaleStretchBuffer& buffer = game_device_data.rs_stretch_depth;
+         if (dsv_format == DXGI_FORMAT_UNKNOWN)
+         {
+            if (!std::exchange(buffer.skip_logged, true))
+               BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale, the scene depth isn't stretched (format {})", uint32_t(desc.Format)));
+         }
+         else if (PrepareRenderScaleStretchBuffer(native_device, game_device_data.scene_depth_resource.get(), srv_format, buffer, "scene depth"))
+         {
+            if (buffer.source.get() != game_device_data.scene_depth_resource.get() || !buffer.dsv)
+            {
+               buffer.dsv.reset();
+               D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
+               dsv_desc.Format = dsv_format;
+               dsv_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+               if (FAILED(native_device->CreateDepthStencilView(game_device_data.scene_depth_resource.get(), &dsv_desc, buffer.dsv.put())))
+               {
+                  buffer.temp.reset();
+                  buffer.temp_srv.reset();
+                  if (!std::exchange(buffer.skip_logged, true))
+                     BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: render scale, the scene depth isn't stretched (no DSV)");
+               }
+            }
+            if (buffer.dsv)
+            {
+               buffer.source = game_device_data.scene_depth_resource;
+               jobs.push_back({&buffer, game_device_data.scene_depth_resource, true});
+            }
+         }
+      }
+      if (jobs.empty())
+         return;
+
+      // The copies first (every pass below reads the buffers as they were), then the stretch passes
+      for (const Job& job : jobs)
+         native_device_context->CopyResource(job.buffer->temp.get(), job.resource.get());
+
+      DrawStateStack<DrawStateStackType::FullGraphics> draw_state_stack;
+      draw_state_stack.Cache(native_device_context, device_data.uav_max_count);
+
+      native_device_context->RSSetScissorRects(0, nullptr);
+      native_device_context->RSSetState(nullptr);
+      native_device_context->IASetInputLayout(nullptr);
+      native_device_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+      const FLOAT blend_factor[4] = {1.f, 1.f, 1.f, 1.f};
+      native_device_context->OMSetBlendState(device_data.default_blend_state.get(), blend_factor, 0xFFFFFFFF);
+      native_device_context->VSSetShader(copy_vs, nullptr, 0);
+      ID3D11Buffer* const constants = game_device_data.rs_stretch_constants.get();
+      native_device_context->PSSetConstantBuffers(0, 1, &constants);
+
+      for (const Job& job : jobs)
+      {
+         ComPtr<ID3D11Texture2D> texture;
+         job.resource->QueryInterface(IID_PPV_ARGS(texture.put()));
+         D3D11_TEXTURE2D_DESC desc = {};
+         texture->GetDesc(&desc);
+         const UINT extent_x = (std::min)(RenderScaledExtent(desc.Width, g_render_scale_x), desc.Width);
+         const UINT extent_y = (std::min)(RenderScaledExtent(desc.Height, g_render_scale_y), desc.Height);
+         const float values[4] = {float(extent_x) / float(desc.Width), float(extent_y) / float(desc.Height), float(extent_x), float(extent_y)};
+         native_device_context->UpdateSubresource(constants, 0, nullptr, values, 0, 0);
+
+         D3D11_VIEWPORT viewport = {};
+         viewport.Width = float(desc.Width);
+         viewport.Height = float(desc.Height);
+         viewport.MinDepth = 0.f;
+         viewport.MaxDepth = 1.f;
+         native_device_context->RSSetViewports(1, &viewport);
+         // The render target first: the game may still have this resource bound as an SRV (the runtime unbinds it), the stack puts it back
+         if (job.depth)
+         {
+            native_device_context->OMSetDepthStencilState(game_device_data.rs_stretch_depth_state.get(), 0);
+            native_device_context->OMSetRenderTargets(0, nullptr, job.buffer->dsv.get());
+            native_device_context->PSSetShader(depth_ps, nullptr, 0);
+         }
+         else
+         {
+            native_device_context->OMSetDepthStencilState(device_data.default_depth_stencil_state.get(), 0);
+            ID3D11RenderTargetView* const rtv = job.buffer->rtv.get();
+            native_device_context->OMSetRenderTargets(1, &rtv, nullptr);
+            native_device_context->PSSetShader(color_ps, nullptr, 0);
+         }
+         ID3D11ShaderResourceView* const srvs[2] = {job.buffer->temp_srv.get(), nullptr};
+         native_device_context->PSSetShaderResources(0, 2, srvs);
+         native_device_context->Draw(4, 0);
+      }
+
+      draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
+   }
+
    // DLSS in place of the game's anti-aliasing, at the first bloom prefilter draw (0x82CC606A) of a frame, before it runs. The input is the scene the prefilter reads (its t0:
    // linear, R16G16B16A16_FLOAT, output size, single sampled), with the motion vectors of this frame's scene draws ("batman.mv": unjittered, UV space, see "motion_vectors.h")
    // and the depth of the scene draws (the scene DSV). The output is copied back into the scene, which the prefilter then reads, and RCAS sharpens it.
@@ -970,6 +1258,10 @@ public:
 
       native_device_context->CopyResource(scene_texture.get(), game_device_data.dlss_output_texture.get());
 
+      // Render scale: the buffers the passes after the upscaler read are at the render size, the stretch takes them to the output size
+      if (render_scale_active)
+         StretchRenderScaleBuffers(native_device, native_device_context, device_data, game_device_data);
+
       game_device_data.dlss_reset = false;
       game_device_data.dlss_output_width = scene_desc.Width;
       game_device_data.dlss_output_height = scene_desc.Height;
@@ -1060,6 +1352,13 @@ public:
                   ao_scaled_viewports[i].Height = (std::min)(ao_viewports[i].Height, drawn_height);
                }
                ao_draw = true;
+               // The targets the stretch after the upscaler takes back to full size (the linear depth pass, and the last blur: the packed depth / AO)
+               if (ao_hash == 0x218F07A1 || last_pass)
+               {
+                  ComPtr<ID3D11RenderTargetView> ao_rtv;
+                  native_device_context->OMGetRenderTargets(1, ao_rtv.put(), nullptr);
+                  (ao_hash == 0x218F07A1 ? game_device_data.rs_linear_depth_rtv : game_device_data.rs_ao_rtv) = ao_rtv;
+               }
             }
             else
                BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale, AO pass 0x{:08X} left at full size (no source or viewport)", ao_hash));
@@ -1293,6 +1592,8 @@ public:
       game_device_data.ui_phase = false;
       game_device_data.mask_composite_drawn = false;
       game_device_data.emissive_mask_srv.reset();
+      game_device_data.rs_linear_depth_rtv.reset();
+      game_device_data.rs_ao_rtv.reset();
       game_device_data.prefilter_ran_this_frame = false;
       game_device_data.ui_scene_resource.reset();
       game_device_data.back_buffer_tested = nullptr;
@@ -1341,6 +1642,14 @@ public:
          render_height = (std::max)(1u, UINT(std::round(output_height * scale)));
       }
       g_render_scale_active = render_scale_active;
+      if (!render_scale_active)
+      {
+         // The stretch's copies and views aren't needed (and hold the game's resources): dropped while the render scale is off
+         game_device_data.rs_stretch_linear_depth = {};
+         game_device_data.rs_stretch_ao = {};
+         game_device_data.rs_stretch_glow = {};
+         game_device_data.rs_stretch_depth = {};
+      }
       g_render_width = render_width;
       g_render_height = render_height;
       g_render_scale_x = render_scale_active ? float(render_width) / output_width : 1.f;
