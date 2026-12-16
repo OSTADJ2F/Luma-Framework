@@ -9,6 +9,7 @@
     <ClInclude Include="dxbc.h" />
     <ClInclude Include="motion_vector_patch.h" />
     <ClInclude Include="light_cap_patch.h" />
+    <ClInclude Include="prepass_family.h" />
     <ClInclude Include="emissive_auto.h" />
     <ClInclude Include="motion_vectors.h" />
     <ClInclude Include="perf_timers.h" />

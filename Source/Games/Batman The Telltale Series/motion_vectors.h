@@ -22,6 +22,7 @@
 #include "light_cap_patch.h"
 #include "motion_vector_patch.h"
 #include "perf_timers.h"
+#include "prepass_family.h"
 
 namespace BatmanMotionVectors
 {
@@ -85,6 +86,8 @@ namespace BatmanMotionVectors
       std::unordered_map<const ID3D11InputLayout*, std::vector<InputElement>> input_layout_elements;
       // The bytecode of every VS/PS pipeline created by the game, keyed by the pipeline handle (erased at destruction). Core's pipeline cache is the fallback
       std::unordered_map<uint64_t, std::vector<uint8_t>> pipeline_bytecode;
+      // The pixel shader pipelines classified as the depth prepass family at creation (see "prepass_family.h")
+      std::unordered_set<uint64_t> prepass_family;
    };
 
    struct PatchedVertexShader
@@ -981,6 +984,15 @@ namespace BatmanMotionVectors
       }
    }
 
+   // Pixel shaders classified as the depth prepass family so far (exposed to the MCP as "rs.prepass_family_shaders")
+   inline uint32_t g_prepass_family_shaders = 0;
+   // Whether the pipeline (the game's original pixel shader's handle) is in the prepass family
+   inline bool IsPrepassFamily(State& state, uint64_t pipeline_handle)
+   {
+      const std::lock_guard lock(state.capture.mutex);
+      return state.capture.prepass_family.contains(pipeline_handle);
+   }
+
    // "init_pipeline" (all builds): copies the bytecode of a VS or PS pipeline (once, at creation), keyed by the pipeline handle
    inline void OnInitPipelineShaderBytecode(State& state, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects, reshade::api::pipeline pipeline)
    {
@@ -996,8 +1008,11 @@ namespace BatmanMotionVectors
             return;
          const auto* code = static_cast<const uint8_t*>(desc->code);
          std::vector<uint8_t> copy(code, code + desc->code_size);
+         const bool prepass_family = subobject.type == reshade::api::pipeline_subobject_type::pixel_shader && BatmanPrepassFamily::Classify(code, desc->code_size);
          const std::lock_guard lock(state.capture.mutex);
          state.capture.pipeline_bytecode[pipeline.handle] = std::move(copy);
+         if (prepass_family && state.capture.prepass_family.insert(pipeline.handle).second)
+            g_prepass_family_shaders++;
          return;
       }
    }
@@ -1010,6 +1025,8 @@ namespace BatmanMotionVectors
       const std::lock_guard lock(state.capture.mutex);
       state.capture.input_layout_elements.erase(reinterpret_cast<ID3D11InputLayout*>(uintptr_t(pipeline.handle)));
       state.capture.pipeline_bytecode.erase(pipeline.handle);
+      if (state.capture.prepass_family.erase(pipeline.handle) > 0 && g_prepass_family_shaders > 0)
+         g_prepass_family_shaders--;
    }
 } // namespace BatmanMotionVectors
 
