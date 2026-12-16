@@ -183,6 +183,9 @@ uint32_t g_rs_ao_not_replaced_frame = 0, g_rs_ao_not_replaced = 0;
 bool g_render_scale_blocked = false;
 int g_render_scale_blocked_percent = 0;
 SR::Type g_render_scale_blocked_sr_type = SR::Type::None;
+float g_render_scale_blocked_output_x = 0.f, g_render_scale_blocked_output_y = 0.f;
+// Failures of the upscaler in a row, counted among the frames the scale was active (3 block it)
+int g_render_scale_fail_streak = 0;
 
 // The pixel extent of a full size extent at a render scale (never 0). The small bias keeps a scale made from integer sizes (render / output) from rounding up by float error.
 inline UINT RenderScaledExtent(UINT full, float scale)
@@ -1526,13 +1529,22 @@ public:
          device_data.taa_detected = true; // The overlay's SR tick: the anti-aliasing that DLSS replaces runs
          const bool scale_was_active = g_render_scale_active;
          const char* fail_reason = "";
-         if (!TryDrawDLSS(native_device, native_device_context, device_data, game_device_data, fail_reason) && scale_was_active)
+         const bool dlss_ok = TryDrawDLSS(native_device, native_device_context, device_data, game_device_data, fail_reason);
+         if (scale_was_active)
          {
-            // This frame was drawn shrunk and isn't upscaled: the scale stays off until the percent or the SR type changes (see "OnPresent()")
-            g_render_scale_blocked = true;
-            g_render_scale_blocked_percent = g_render_scale_percent;
-            g_render_scale_blocked_sr_type = device_data.sr_type;
-            BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale blocked, the upscaler failed at the render size ({})", fail_reason));
+            if (dlss_ok)
+               g_render_scale_fail_streak = 0;
+            else if (++g_render_scale_fail_streak >= 3)
+            {
+               // 3 failed frames in a row (among the active ones) drawn shrunk and not upscaled: the scale stays off until the percent, the SR type or the output size changes (see "OnPresent()")
+               g_render_scale_blocked = true;
+               g_render_scale_blocked_percent = g_render_scale_percent;
+               g_render_scale_blocked_sr_type = device_data.sr_type;
+               g_render_scale_blocked_output_x = device_data.output_resolution.x;
+               g_render_scale_blocked_output_y = device_data.output_resolution.y;
+               g_render_scale_fail_streak = 0;
+               BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale blocked, the upscaler failed 3 frames in a row at the render size ({})", fail_reason));
+            }
          }
          g_pre_upscaler_phase = false; // The draws after this are at the output size (DLSS ran, or the frame stays as it is)
       }
@@ -1669,7 +1681,7 @@ public:
       // Render scale for the next frame's draws (like the jitter): active only if SR (DLSS / FSR) drew this frame and the scale is below 100%
       const float output_width = device_data.output_resolution.x;
       const float output_height = device_data.output_resolution.y;
-      if (g_render_scale_blocked && (g_render_scale_percent != g_render_scale_blocked_percent || sr_type != g_render_scale_blocked_sr_type))
+      if (g_render_scale_blocked && (g_render_scale_percent != g_render_scale_blocked_percent || sr_type != g_render_scale_blocked_sr_type || device_data.output_resolution.x != g_render_scale_blocked_output_x || device_data.output_resolution.y != g_render_scale_blocked_output_y))
          g_render_scale_blocked = false;
       const bool render_scale_active = sr_drawn && !g_render_scale_blocked && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR || sr_type == SR::Type::FSR_4) && g_render_scale_percent < default_render_scale_percent && output_width >= 1.f && output_height >= 1.f;
       UINT render_width = output_width >= 1.f ? UINT(output_width + 0.5f) : 1u;
