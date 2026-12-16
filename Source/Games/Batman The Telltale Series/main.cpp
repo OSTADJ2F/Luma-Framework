@@ -175,6 +175,14 @@ uint32_t g_rs_depth_only_shrunk_frame = 0, g_rs_depth_only_shrunk = 0;
 // (an unknown pass of another level: it would be drawn at full size over the sub-rect, see "Shaders/Batman The Telltale Series/AO_*.hlsl")
 uint32_t g_rs_ao_draws_frame = 0, g_rs_ao_draws = 0;
 uint32_t g_rs_unknown_prepasses_frame = 0, g_rs_unknown_prepasses = 0;
+// Counters: pre-upscaler draws into an output size colour target that aren't scene / depth only / AO draws (they'd draw full size over the sub-rect), and AO chain draws whose replacement didn't run (kept at full size)
+uint32_t g_rs_unknown_scene_rt_draws_frame = 0, g_rs_unknown_scene_rt_draws = 0;
+uint32_t g_rs_ao_not_replaced_frame = 0, g_rs_ao_not_replaced = 0;
+// Set when the upscaler failed to draw while the render scale was active (that frame was shown shrunk): the scale then stays off, so a failure that only happens at the render size doesn't flicker.
+// Cleared when the render scale percent or the SR type changes (see "OnPresent()").
+bool g_render_scale_blocked = false;
+int g_render_scale_blocked_percent = 0;
+SR::Type g_render_scale_blocked_sr_type = SR::Type::None;
 
 // The pixel extent of a full size extent at a render scale (never 0). The small bias keeps a scale made from integer sizes (render / output) from rounding up by float error.
 inline UINT RenderScaledExtent(UINT full, float scale)
@@ -190,7 +198,9 @@ constexpr uint32_t kAOPixelShaders[] = {0x218F07A1, 0x313E3495, 0x7779334E, 0x23
 constexpr uint32_t kAOLastPixelShaders[] = {0x599DE4AE, 0x1CB820FD};
 // This draw's values for the shaders above (thread local: set in "OnDrawOrDispatchBatman()", read by "UpdateLumaInstanceDataCB()" of the same draw on the same thread)
 thread_local float t_ao_uv_scale[2] = {1.f, 1.f};
-thread_local float t_ao_uv_max[2] = {1.f, 1.f};
+// RenderUVMax never clamps (a float16 max) unless the AO handling sets the sub-rect's one: the AO replacements' min(uv, max) is then a no-op, as in the vanilla shaders
+constexpr float kRenderUVNoClamp = 65504.f;
+thread_local float t_ao_uv_max[2] = {kRenderUVNoClamp, kRenderUVNoClamp};
 
 // Settings menu: show technical tooltips instead of the short ones
 bool g_enthusiast_tooltips = false;
@@ -342,7 +352,7 @@ public:
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
       // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
-      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}});
+      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}, {"rs.unknown_scene_rt_draws", &g_rs_unknown_scene_rt_draws}, {"rs.ao_not_replaced", &g_rs_ao_not_replaced}});
       Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
       Mcp::RegisterCounters({{"lightcap.patched_shaders", &BatmanLightCap::g_patched_shaders}});
@@ -1088,8 +1098,9 @@ public:
    // linear, R16G16B16A16_FLOAT, output size, single sampled), with the motion vectors of this frame's scene draws ("batman.mv": unjittered, UV space, see "motion_vectors.h")
    // and the depth of the scene draws (the scene DSV). The output is copied back into the scene, which the prefilter then reads, and RCAS sharpens it.
    // Returns false, with the scene left as it is, if SR isn't on, isn't ready, or didn't draw.
-   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data)
+   bool TryDrawDLSS(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, BatmanTheTelltaleSeriesGameDeviceData& game_device_data, const char*& fail_reason)
    {
+      fail_reason = "SR off, not ready or not usable";
       BatmanMotionVectors::CreatingOwnObjects creating_own_objects;
       if (device_data.sr_type == SR::Type::None || device_data.sr_suppressed)
          return false;
@@ -1105,12 +1116,14 @@ public:
       if (BatmanMotionVectors::g_drawn_frame == 0 || !game_device_data.batman_mv.texture || !game_device_data.batman_mv.srv)
       {
          BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, no scene draw with mod motion vectors this frame");
+         fail_reason = "no scene draw with motion vectors";
          return false;
       }
 
       // The scene: t0 of the bloom prefilter
       ComPtr<ID3D11ShaderResourceView> srv_scene;
       native_device_context->PSGetShaderResources(0, 1, srv_scene.put());
+      fail_reason = "scene texture not found";
       if (!srv_scene)
          return false;
       ComPtr<ID3D11Resource> scene_resource;
@@ -1125,6 +1138,7 @@ public:
       ComPtr<ID3D11Texture2D> depth_texture;
       if (game_device_data.scene_depth_frame_resource)
          game_device_data.scene_depth_frame_resource->QueryInterface(IID_PPV_ARGS(depth_texture.put()));
+      fail_reason = "scene depth not found";
       if (!depth_texture)
          return false;
 
@@ -1134,6 +1148,7 @@ public:
       depth_texture->GetDesc(&depth_desc);
       const UINT output_width = UINT(device_data.output_resolution.x + 0.5f);
       const UINT output_height = UINT(device_data.output_resolution.y + 0.5f);
+      fail_reason = "scene or depth size / format mismatch";
       if (scene_desc.Width != output_width || scene_desc.Height != output_height || scene_desc.SampleDesc.Count != 1 || scene_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
          return false;
       if (depth_desc.Width != output_width || depth_desc.Height != output_height || depth_desc.SampleDesc.Count != 1)
@@ -1142,8 +1157,8 @@ public:
          return false;
 
       // Failed draws reset the history of the next one
-      auto fail = [&game_device_data]()
-      { game_device_data.dlss_reset = true; return false; };
+      auto fail = [&game_device_data, &fail_reason](const char* reason)
+      { game_device_data.dlss_reset = true; fail_reason = reason; return false; };
 
       // DLSS writes to a copy with UAV support (the scene is only a render target and a shader resource), copied back to the scene after
       bool recreate_output = !game_device_data.dlss_output_texture;
@@ -1162,7 +1177,7 @@ public:
          copy_desc.CPUAccessFlags = 0;
          copy_desc.Usage = D3D11_USAGE_DEFAULT;
          if (FAILED(native_device->CreateTexture2D(&copy_desc, nullptr, game_device_data.dlss_output_texture.put())))
-            return fail();
+            return fail("output texture creation failed");
       }
 
       // The depth stays for the next frames: the render scale shrinks the depth only draws that bind it before this frame's scene draws (see "OnDrawOrDispatchBatman()")
@@ -1203,7 +1218,7 @@ public:
          draw_state_stack.Restore(native_device_context, device_data.uav_max_count);
          compute_state_stack.Restore(native_device_context, device_data.uav_max_count);
          BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, motion vectors fill refused");
-         return fail();
+         return fail("motion vectors fill refused");
       }
 
       // The jitter is the one picked in "OnPresent()" (Halton): the same values shift the scene draws' viewports
@@ -1252,7 +1267,7 @@ public:
       if (!dlss_succeeded)
       {
          BatmanMotionVectors::LogOnce(reshade::log::level::warning, "Batman: DLSS skipped, the SR draw failed");
-         return fail();
+         return fail("the SR draw failed");
       }
       BatmanMotionVectors::LogOnce(reshade::log::level::info, "Batman: DLSS running with mod motion vectors");
 
@@ -1292,7 +1307,7 @@ public:
       // Render scale, the game's AO chain: before the upscaler its draws go to the render size sub-rect (viewport) and read the sources' sub-rects (shader UV scale), the values are set before
       // the cbuffers below are. Everything else about them is vanilla: after the upscaler, with the scale off or with a source that can't be read the values stay (1,1) / (1,1) and the viewport is kept.
       t_ao_uv_scale[0] = t_ao_uv_scale[1] = 1.f;
-      t_ao_uv_max[0] = t_ao_uv_max[1] = 1.f;
+      t_ao_uv_max[0] = t_ao_uv_max[1] = kRenderUVNoClamp;
       const bool is_graphics_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
       const bool render_scale_pre_upscaler = g_render_scale_active && g_pre_upscaler_phase;
       D3D11_VIEWPORT ao_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
@@ -1310,7 +1325,13 @@ public:
                break;
             }
          }
-         if (ao_hash != 0)
+         if (ao_hash != 0 && !is_custom_pass)
+         {
+            // The replacement didn't run (it failed to compile / load): the vanilla shader would read unscaled UVs, so the draw stays at full size
+            g_rs_ao_not_replaced_frame++;
+            BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale, AO pass 0x{:08X} left at full size (its replacement isn't running)", ao_hash));
+         }
+         else if (ao_hash != 0)
          {
             // The source (t0) the pass reads: its size decides the last texel centre inside the sub-rect it was drawn in
             ComPtr<ID3D11ShaderResourceView> source_srv;
@@ -1411,6 +1432,12 @@ public:
             g_rs_unknown_prepasses_frame++;
             BatmanMotionVectors::LogOnce(reshade::log::level::info, std::format("Batman: render scale, pre-upscaler draw into a {}x{} target with PS 0x{:08X} (not an AO pass)", color_desc->Width, color_desc->Height, uint32_t(original_shader_hashes.pixel_shaders[0])));
          }
+         // The bloom prefilter (it triggers the upscaler below) isn't an unknown pass
+         else if (color_desc && !original_shader_hashes.Contains(0x82CC606A, reshade::api::shader_stage::pixel))
+         {
+            g_rs_unknown_scene_rt_draws_frame++;
+            BatmanMotionVectors::LogOnce(reshade::log::level::info, std::format("Batman: render scale, pre-upscaler draw into an output size target that isn't a scene / depth only / AO draw, PS 0x{:08X} (drawn full size over the sub-rect)", uint32_t(original_shader_hashes.pixel_shaders[0])));
+         }
       }
       if (apply_render_scale)
       {
@@ -1436,10 +1463,11 @@ public:
                modified_viewports[i] = viewports[i];
                if (apply_render_scale)
                {
-                  modified_viewports[i].TopLeftX = 0.f;
-                  modified_viewports[i].TopLeftY = 0.f;
-                  modified_viewports[i].Width = float(g_render_width);
-                  modified_viewports[i].Height = float(g_render_height);
+                  // The original viewport scaled (a full target viewport gives exactly the render size)
+                  modified_viewports[i].TopLeftX = viewports[i].TopLeftX * g_render_scale_x;
+                  modified_viewports[i].TopLeftY = viewports[i].TopLeftY * g_render_scale_y;
+                  modified_viewports[i].Width = (std::max)(1.f, std::round(viewports[i].Width * g_render_scale_x));
+                  modified_viewports[i].Height = (std::max)(1.f, std::round(viewports[i].Height * g_render_scale_y));
                }
                if (apply_jitter)
                {
@@ -1496,7 +1524,16 @@ public:
       {
          game_device_data.dlss_tried_frame = true;
          device_data.taa_detected = true; // The overlay's SR tick: the anti-aliasing that DLSS replaces runs
-         TryDrawDLSS(native_device, native_device_context, device_data, game_device_data);
+         const bool scale_was_active = g_render_scale_active;
+         const char* fail_reason = "";
+         if (!TryDrawDLSS(native_device, native_device_context, device_data, game_device_data, fail_reason) && scale_was_active)
+         {
+            // This frame was drawn shrunk and isn't upscaled: the scale stays off until the percent or the SR type changes (see "OnPresent()")
+            g_render_scale_blocked = true;
+            g_render_scale_blocked_percent = g_render_scale_percent;
+            g_render_scale_blocked_sr_type = device_data.sr_type;
+            BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale blocked, the upscaler failed at the render size ({})", fail_reason));
+         }
          g_pre_upscaler_phase = false; // The draws after this are at the output size (DLSS ran, or the frame stays as it is)
       }
 
@@ -1632,7 +1669,9 @@ public:
       // Render scale for the next frame's draws (like the jitter): active only if SR (DLSS / FSR) drew this frame and the scale is below 100%
       const float output_width = device_data.output_resolution.x;
       const float output_height = device_data.output_resolution.y;
-      const bool render_scale_active = sr_drawn && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR || sr_type == SR::Type::FSR_4) && g_render_scale_percent < default_render_scale_percent && output_width >= 1.f && output_height >= 1.f;
+      if (g_render_scale_blocked && (g_render_scale_percent != g_render_scale_blocked_percent || sr_type != g_render_scale_blocked_sr_type))
+         g_render_scale_blocked = false;
+      const bool render_scale_active = sr_drawn && !g_render_scale_blocked && (sr_type == SR::Type::DLSS || sr_type == SR::Type::FSR || sr_type == SR::Type::FSR_4) && g_render_scale_percent < default_render_scale_percent && output_width >= 1.f && output_height >= 1.f;
       UINT render_width = output_width >= 1.f ? UINT(output_width + 0.5f) : 1u;
       UINT render_height = output_height >= 1.f ? UINT(output_height + 0.5f) : 1u;
       if (render_scale_active)
@@ -1663,6 +1702,10 @@ public:
       g_rs_ao_draws_frame = 0;
       g_rs_unknown_prepasses = g_rs_unknown_prepasses_frame;
       g_rs_unknown_prepasses_frame = 0;
+      g_rs_unknown_scene_rt_draws = g_rs_unknown_scene_rt_draws_frame;
+      g_rs_unknown_scene_rt_draws_frame = 0;
+      g_rs_ao_not_replaced = g_rs_ao_not_replaced_frame;
+      g_rs_ao_not_replaced_frame = 0;
       device_data.render_resolution.x = float(render_width);
       device_data.render_resolution.y = float(render_height);
 
