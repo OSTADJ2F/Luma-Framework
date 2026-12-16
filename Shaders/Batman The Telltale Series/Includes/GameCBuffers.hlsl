@@ -30,6 +30,9 @@ namespace CB
 	struct LumaGameData
 	{
 		float SkyExpand; // 1 = this sky backdrop draw is part of the scene (before the bloom prefilter), 0 = after it (menu backdrops in the UI phase)
+		float2 RenderUVScale; // Render scale, game AO chain draws only: texture UV scale to the render size sub-rect of the full size targets, (1,1) = vanilla (see "RenderScaleAO.hlsl")
+		float RenderUVPadding; // Keeps RenderUVMax on its own 16 byte row, the same in HLSL and c++
+		float2 RenderUVMax; // Max UV inside the render size sub-rect of the pass's source texture (last texel centre), (1,1) = vanilla
 	};
 }
 

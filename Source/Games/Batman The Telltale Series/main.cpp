@@ -148,6 +148,26 @@ bool g_pre_upscaler_phase = false;
 // Counters (frame / last frame, see "OnPresent()"): scene draws, and depth only scene draws (no colour target), drawn with the render size viewport
 uint32_t g_rs_scene_draws_shrunk_frame = 0, g_rs_scene_draws_shrunk = 0;
 uint32_t g_rs_depth_only_shrunk_frame = 0, g_rs_depth_only_shrunk = 0;
+// Counters: the game AO chain's draws drawn at the render size, and the other pre-upscaler draws into a target that isn't the output's size and whose pixel shader isn't an AO one
+// (an unknown pass of another level: it would be drawn at full size over the sub-rect, see "Shaders/Batman The Telltale Series/AO_*.hlsl")
+uint32_t g_rs_ao_draws_frame = 0, g_rs_ao_draws = 0;
+uint32_t g_rs_unknown_prepasses_frame = 0, g_rs_unknown_prepasses = 0;
+
+// The pixel extent of a full size extent at a render scale (never 0). The small bias keeps a scale made from integer sizes (render / output) from rounding up by float error.
+inline UINT RenderScaledExtent(UINT full, float scale)
+{
+   return (std::max)(1u, UINT(std::ceil(double(full) * double(scale) - 1e-3)));
+}
+
+// The game's ambient occlusion chain (see "Shaders/Batman The Telltale Series/AO_*.hlsl"): every pass is a fullscreen pass addressing its textures by 0-1 coordinates of the
+// target, so before the upscaler it draws in the render size sub-rect and its shader scales its reads (LumaData.GameData.RenderUVScale / RenderUVMax, set per draw).
+// 0x1AD1137A is also the depth of field's downsample after the upscaler: only its draws before the upscaler are scaled. Season 2 has its own blurs (0xA98BCDD8, 0x1CB820FD).
+constexpr uint32_t kAOPixelShaders[] = {0x218F07A1, 0x313E3495, 0x7779334E, 0x23C4C3C6, 0xDB98E602, 0x1AD1137A, 0xC2F42A51, 0xAEC16EDD, 0x599DE4AE, 0xA98BCDD8, 0x1CB820FD};
+// The last pass of the chain, the vertical blur (taps along y, see the disassembly): its viewport is 1 texel bigger each way, so the lit shaders' bilinear reads at the sub-rect's edge find defined values
+constexpr uint32_t kAOLastPixelShaders[] = {0x599DE4AE, 0x1CB820FD};
+// This draw's values for the shaders above (thread local: set in "OnDrawOrDispatchBatman()", read by "UpdateLumaInstanceDataCB()" of the same draw on the same thread)
+thread_local float t_ao_uv_scale[2] = {1.f, 1.f};
+thread_local float t_ao_uv_max[2] = {1.f, 1.f};
 
 // Settings menu: show technical tooltips instead of the short ones
 bool g_enthusiast_tooltips = false;
@@ -299,7 +319,7 @@ public:
       Mcp::RegisterCounters({{"mv.fill_dispatches", &BatmanMotionVectors::g_fill_dispatches_last_frame}, {"mv.drawn", &BatmanMotionVectors::g_drawn_last_frame}, {"mv.refused_target", &BatmanMotionVectors::g_refused_target_last_frame}, {"mv.refused_blend", &BatmanMotionVectors::g_refused_blend_last_frame}, {"mv.refused_shader", &BatmanMotionVectors::g_refused_shader_last_frame}, {"mv.skinned_prev_bound", &BatmanMotionVectors::g_skinned_prev_bound_last_frame}});
       Mcp::RegisterTextures({{"batman.mv", [](DeviceData& device_data) -> ID3D11DeviceChild* { return GetGameDeviceData(device_data).batman_mv.texture.get(); }}});
       // Development-only CPU timers (see "perf_timers.h"): average microseconds per frame, and draw handler calls per frame
-      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}});
+      Mcp::RegisterCounters({{"rs.scene_draws_shrunk", &g_rs_scene_draws_shrunk}, {"rs.depth_only_shrunk", &g_rs_depth_only_shrunk}, {"rs.ao_draws", &g_rs_ao_draws}, {"rs.unknown_prepasses", &g_rs_unknown_prepasses}});
       Mcp::RegisterCounters({{"perf.draw_total_us", &BatmanPerf::g_avg_us[BatmanPerf::DrawTotal]}, {"perf.capture_us", &BatmanPerf::g_avg_us[BatmanPerf::Capture]}, {"perf.mv_us", &BatmanPerf::g_avg_us[BatmanPerf::MotionVectors]}, {"perf.ui_us", &BatmanPerf::g_avg_us[BatmanPerf::UI]}, {"perf.draws", &BatmanPerf::g_draws_avg}});
       // Pixel shaders whose 4.0 light clamp was lifted at creation (see "light_cap_patch.h")
       Mcp::RegisterCounters({{"lightcap.patched_shaders", &BatmanLightCap::g_patched_shaders}});
@@ -977,6 +997,72 @@ public:
    {
       auto& game_device_data = GetGameDeviceData(device_data);
 
+      // Render scale, the game's AO chain: before the upscaler its draws go to the render size sub-rect (viewport) and read the sources' sub-rects (shader UV scale), the values are set before
+      // the cbuffers below are. Everything else about them is vanilla: after the upscaler, with the scale off or with a source that can't be read the values stay (1,1) / (1,1) and the viewport is kept.
+      t_ao_uv_scale[0] = t_ao_uv_scale[1] = 1.f;
+      t_ao_uv_max[0] = t_ao_uv_max[1] = 1.f;
+      const bool is_graphics_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
+      const bool render_scale_pre_upscaler = g_render_scale_active && g_pre_upscaler_phase;
+      D3D11_VIEWPORT ao_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+      D3D11_VIEWPORT ao_scaled_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+      UINT ao_viewport_count = 0;
+      bool ao_draw = false;
+      if (is_graphics_draw && render_scale_pre_upscaler)
+      {
+         uint32_t ao_hash = 0;
+         for (const uint32_t hash : kAOPixelShaders)
+         {
+            if (original_shader_hashes.Contains(hash, reshade::api::shader_stage::pixel))
+            {
+               ao_hash = hash;
+               break;
+            }
+         }
+         if (ao_hash != 0)
+         {
+            // The source (t0) the pass reads: its size decides the last texel centre inside the sub-rect it was drawn in
+            ComPtr<ID3D11ShaderResourceView> source_srv;
+            native_device_context->PSGetShaderResources(0, 1, source_srv.put());
+            ComPtr<ID3D11Resource> source_resource;
+            ComPtr<ID3D11Texture2D> source_texture;
+            D3D11_TEXTURE2D_DESC source_desc = {};
+            if (source_srv)
+               source_srv->GetResource(source_resource.put());
+            if (source_resource && SUCCEEDED(source_resource->QueryInterface(IID_PPV_ARGS(source_texture.put()))))
+               source_texture->GetDesc(&source_desc);
+            ao_viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            native_device_context->RSGetViewports(&ao_viewport_count, ao_viewports);
+            const bool reads_no_texture = ao_hash == 0x23C4C3C6; // The view ray pass (position math only): no source, its UV max stays unused
+            if ((reads_no_texture || (source_desc.Width > 0 && source_desc.Height > 0)) && ao_viewport_count > 0 && ao_viewports[0].Width >= 1.f && ao_viewports[0].Height >= 1.f)
+            {
+               const UINT scaled_width = RenderScaledExtent(UINT(ao_viewports[0].Width), g_render_scale_x);
+               const UINT scaled_height = RenderScaledExtent(UINT(ao_viewports[0].Height), g_render_scale_y);
+               // The scale is the viewport's own ratio, so pixel index math (floor(v0 * size)) lands on whole pixels
+               const float scale_x = float(scaled_width) / ao_viewports[0].Width;
+               const float scale_y = float(scaled_height) / ao_viewports[0].Height;
+               t_ao_uv_scale[0] = scale_x;
+               t_ao_uv_scale[1] = scale_y;
+               if (source_desc.Width > 0 && source_desc.Height > 0 && !reads_no_texture)
+               {
+                  t_ao_uv_max[0] = (float(RenderScaledExtent(source_desc.Width, scale_x)) - 0.5f) / float(source_desc.Width);
+                  t_ao_uv_max[1] = (float(RenderScaledExtent(source_desc.Height, scale_y)) - 0.5f) / float(source_desc.Height);
+               }
+               bool last_pass = false;
+               for (const uint32_t hash : kAOLastPixelShaders)
+                  last_pass |= ao_hash == hash;
+               for (UINT i = 0; i < ao_viewport_count; i++)
+               {
+                  ao_scaled_viewports[i] = ao_viewports[i];
+                  ao_scaled_viewports[i].Width = (std::min)(ao_viewports[i].Width, float(scaled_width + (last_pass ? 1u : 0u)));
+                  ao_scaled_viewports[i].Height = (std::min)(ao_viewports[i].Height, float(scaled_height + (last_pass ? 1u : 0u)));
+               }
+               ao_draw = true;
+            }
+            else
+               BatmanMotionVectors::LogOnce(reshade::log::level::warning, std::format("Batman: render scale, AO pass 0x{:08X} left at full size (no source or viewport)", ao_hash));
+         }
+      }
+
       // Replaced shaders drawn by the mod itself (jitter, motion vectors) skip the core's cbuffer update: set Luma's cbuffers here (per draw LumaData, e.g. "SkyExpand")
       if (is_custom_pass && !updated_cbuffers)
       {
@@ -985,8 +1071,17 @@ public:
          updated_cbuffers = true;
       }
 
+      if (ao_draw)
+      {
+         g_rs_ao_draws_frame++;
+         native_device_context->RSSetViewports(ao_viewport_count, ao_scaled_viewports);
+         (*original_draw_dispatch_func)();
+         native_device_context->RSSetViewports(ao_viewport_count, ao_viewports);
+         return DrawOrDispatchOverrideType::Replaced;
+      }
+
       // Scene draws (the same target test as the motion vector draws, see "IsSceneDraw()" in "motion_vectors.h"): the scene's depth is remembered for DLSS
-      const bool is_draw = original_draw_dispatch_func && (stages & reshade::api::shader_stage::all_graphics) != 0;
+      const bool is_draw = is_graphics_draw;
       ComPtr<ID3D11Resource> scene_depth;
       const bool scene_draw = is_draw && BatmanMotionVectors::IsSceneDraw(native_device_context, draw_targets, device_data, scene_depth);
       if (scene_draw)
@@ -1005,6 +1100,16 @@ public:
          }
       }
       const bool apply_render_scale = g_render_scale_active && g_pre_upscaler_phase && (scene_draw || depth_only_draw);
+      // An unknown pre-upscaler pass: drawn into a target that isn't the output's size, and not a pass above. At full size it would cover the sub-rect (a dev counter and a one time log)
+      if (is_draw && render_scale_pre_upscaler && !scene_draw && !depth_only_draw)
+      {
+         const D3D11_TEXTURE2D_DESC* color_desc = draw_targets.Color0Desc(native_device_context);
+         if (color_desc && (color_desc->Width != UINT(device_data.output_resolution.x + 0.5f) || color_desc->Height != UINT(device_data.output_resolution.y + 0.5f)))
+         {
+            g_rs_unknown_prepasses_frame++;
+            BatmanMotionVectors::LogOnce(reshade::log::level::info, std::format("Batman: render scale, pre-upscaler draw into a {}x{} target with PS 0x{:08X} (not an AO pass)", color_desc->Width, color_desc->Height, uint32_t(original_shader_hashes.pixel_shaders[0])));
+         }
+      }
       if (apply_render_scale)
       {
          if (scene_draw)
@@ -1168,6 +1273,9 @@ public:
    void UpdateLumaInstanceDataCB(CB::LumaInstanceDataPadded& data, CommandListData& cmd_list_data, DeviceData& device_data) override
    {
       data.GameData.SkyExpand = GetGameDeviceData(device_data).prefilter_ran_this_frame ? 0.f : 1.f;
+      data.GameData.RenderUVScale = {t_ao_uv_scale[0], t_ao_uv_scale[1]};
+      data.GameData.RenderUVPadding = 0.f;
+      data.GameData.RenderUVMax = {t_ao_uv_max[0], t_ao_uv_max[1]};
    }
 
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
@@ -1239,6 +1347,10 @@ public:
       g_rs_scene_draws_shrunk_frame = 0;
       g_rs_depth_only_shrunk = g_rs_depth_only_shrunk_frame;
       g_rs_depth_only_shrunk_frame = 0;
+      g_rs_ao_draws = g_rs_ao_draws_frame;
+      g_rs_ao_draws_frame = 0;
+      g_rs_unknown_prepasses = g_rs_unknown_prepasses_frame;
+      g_rs_unknown_prepasses_frame = 0;
       device_data.render_resolution.x = float(render_width);
       device_data.render_resolution.y = float(render_height);
 
